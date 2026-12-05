@@ -31,6 +31,12 @@ def main():
             print(f'ok    {name}: {directory} exists')
             continue
         git('clone', '--depth', '1', '--branch', source['ref'], '--filter=blob:none', '--no-checkout', source['url'], str(directory))
+        head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
+        if head != source['commit']:
+            # The branch moved past the lock (freebsd releng/15.1 takes merges): fetch the pinned commit itself.
+            print(f'{name}: {source["ref"]} is {head}, fetching locked {source["commit"]}')
+            git('-C', str(directory), 'fetch', '-q', '--depth', '1', 'origin', source['commit'])
+            git('-C', str(directory), 'checkout', '-q', '--detach', 'FETCH_HEAD')
         git('-C', str(directory), 'sparse-checkout', 'set', '--no-cone', *source['paths'])
         git('-C', str(directory), 'read-tree', '-mu', 'HEAD')
         head = subprocess.run(['git', '-C', str(directory), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True).stdout.strip()
