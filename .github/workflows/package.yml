@@ -49,30 +49,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          # UniXNU main as of 2026-11-10: the 4K pager, union readdir and module load order fixes (f105b31), the root union's file
-          # system number (ee54dcd), the calendar from the kernel's build date (d830d23) and RamBlock 60a54ce. Its drivers and
-          # patches read the boot arguments without the sheng- prefix (47ec6a5; board.toml names the ones they read).
-          ref: 00f47f6875749dec49bb782718dff1de28006856
+          # UniXNU main as of 2026-12-04 (PR #332 M5.0 GPU + PR #84/#79/#77 AdrenoMetal + Adreno740 PR #36 + GopFramebuffer PR #14 + R16 VM).
+          ref: f383c9fad229bee0e9b2161fd05c6eaf78bc858e
           path: UniXNU
           submodules: false
       - name: UniXNU submodules
-        # 47ec6a5 pins AppleKeyStoreState 6ff4f11d, which its repository does not have (2026-11-10). Every other submodule is
-        # checked out at its pin; AppleKeyStoreState at its pin when that can be fetched, else at its main 58e5461 (the pin only
-        # renamed boot arguments, and the driver reads none).
         working-directory: UniXNU
         run: |
-          for p in $(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' | awk '{print $2}'); do
-            [ "$p" = drivers/AppleKeyStoreState ] && continue
-            git submodule update --init --recursive -- "$p"
-          done
-          if ! git submodule update --init --recursive -- drivers/AppleKeyStoreState; then
-            git -C drivers/AppleKeyStoreState fetch -q origin 58e5461ed3b751e4c91426b72d8686419abe9550
-            git -C drivers/AppleKeyStoreState checkout -q --detach 58e5461ed3b751e4c91426b72d8686419abe9550
-            # unixnu fetch and build run `git submodule update --init --recursive` themselves: record the fallback in this
-            # checkout's index (not committed), so they keep it instead of fetching the missing pin again.
-            git update-index --cacheinfo 160000,58e5461ed3b751e4c91426b72d8686419abe9550,drivers/AppleKeyStoreState
-            echo "::warning::AppleKeyStoreState at 58e5461 instead of the unfetchable pin"
-          fi
+          git submodule update --init --recursive
           git submodule status --recursive | awk '{print $1, $2}' | head -40
       - uses: actions/checkout@v4
         # Only the panic-screen font of the payload's entry probe (patch-xnu-entry-probe.py reads it through UNIXNU_UEFI), from
@@ -231,9 +215,9 @@ jobs:
             ${{ env.WORK }}/tree/build/mesa-tu-ios27.cross
             ${{ env.WORK }}/tree/build/m2v-target
             ${{ env.WORK }}/tree/build/adreno-metal-bridge
-          key: aston-ios27-gpu-v1-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
+          key: aston-ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
           restore-keys: |
-            aston-ios27-gpu-v1-
+            aston-ios27-gpu-v2-
       - name: XNU reference and feeds cache
         id: xnu-ref-cache
         uses: actions/cache/restore@v4
@@ -245,9 +229,9 @@ jobs:
             ${{ env.WORK }}/tree/build/libpthread-kernel
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.json
-          key: aston-ios27-xnu-ref-v1-${{ hashFiles('UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
+          key: aston-ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
           restore-keys: |
-            aston-ios27-xnu-ref-v1-
+            aston-ios27-xnu-ref-v2-
       - name: kernel and payload
         working-directory: UniXNU
         env:
@@ -303,7 +287,7 @@ jobs:
             ${{ env.WORK }}/tree/build/libpthread-kernel
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.json
-          key: aston-ios27-xnu-ref-v1-${{ hashFiles('UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
+          key: aston-ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
       - name: save GPU userspace cache
         uses: actions/cache/save@v4
         if: always() && steps.gpu-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/tree/build/mesa-tu-ios27/src/freedreno/vulkan/libvulkan_freedreno.dylib') != '' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/tree/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a') != ''
@@ -315,7 +299,7 @@ jobs:
             ${{ env.WORK }}/tree/build/mesa-tu-ios27.cross
             ${{ env.WORK }}/tree/build/m2v-target
             ${{ env.WORK }}/tree/build/adreno-metal-bridge
-          key: aston-ios27-gpu-v1-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
+          key: aston-ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
       - name: installation seed backup
         if: always() && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
         uses: actions/upload-artifact@v4

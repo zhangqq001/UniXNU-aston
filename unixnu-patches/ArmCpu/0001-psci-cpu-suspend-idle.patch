@@ -1,8 +1,8 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 98b6c3c..009d97f 100644
+index 8e4db55..afc37c4 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -51,6 +51,28 @@ volatile int32_t armcpu_smp_psci_rc[8];
+@@ -68,6 +68,28 @@ extern "C" boolean_t ml_is_quiescing (void);
  
  #define ARMCPU_SMP_SLOTS 8
  
@@ -28,18 +28,18 @@ index 98b6c3c..009d97f 100644
 +
 +static void idleProbe (void);
 +
- class ArmCpu : public IOCPU {
-   OSDeclareDefaultStructors (ArmCpu)
-   OSSharedPtr<IOMemoryMap> distributor;
-@@ -78,6 +100,7 @@ class ArmCpu : public IOCPU {
-   void enableGic (void);
+ // Wake and idle statistics of one logical core, on cache lines of its own: the core writes them on every interrupt and every IPI it
+ // sends. The counts are always kept. The times need boot-arg diag=1: the kernel then calls idleNotify around every WFI and each IPI
+ // stamps its target, so the rows say what ends a core's idle periods, how long they last, what a send costs the sender and how long
+@@ -139,6 +161,7 @@ class ArmCpu : public IOCPU {
    void interrupt (void);
    static void dispatch (void *target, void *, void *, int);
+   static void idleNotify (cpu_id_t cpu, boolean_t enter, uint64_t *timeout);
 +  static void idleHook (cpu_id_t cpu, boolean_t enter, uint64_t *timeout);
  public:
    IOService *probe (IOService *provider, SInt32 *score) override;
    bool start (IOService *provider) override;
-@@ -482,6 +505,8 @@ bool ArmCpu::start (IOService *provider)
+@@ -657,6 +680,8 @@ bool ArmCpu::start (IOService *provider)
    gController = controller;
    // Newer kernels boot the processor from ml_processor_register, which calls initCPU and enables the GIC and
    // timer; the handler above must already be installed. Older kernels leave initCPU to the driver.
@@ -48,15 +48,15 @@ index 98b6c3c..009d97f 100644
    perfmon_interrupt_handler_func pmi = nullptr;
    kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
    if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
-@@ -513,6 +538,7 @@ bool ArmCpu::finishSecondary (void)
-   info.log_id = logicalId;
-   info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (static_cast<uint32_t> (affinity)));
+@@ -690,6 +715,7 @@ bool ArmCpu::finishSecondary (void)
    info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
+   info.powergate_latency = gIdleLatencyNs;
+   if (gStats) { info.processor_idle = &ArmCpu::idleNotify; }
 +  if (gIdleMode >= 2) { info.processor_idle = &ArmCpu::idleHook; }
+   __atomic_fetch_or (&gCoreSeen, 1U << (logicalId & 7), __ATOMIC_RELEASE);
    perfmon_interrupt_handler_func pmi = nullptr;
    kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
-   if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
-@@ -847,6 +873,139 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
+@@ -1299,6 +1325,139 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
    return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
  }
  

@@ -11,8 +11,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
-PIN = '60a54ce8f86161db958fd8e6edf577081b3c9ae7'
-SOURCE_SHA256 = '8e47a517e5c30ae85e0a706ff97ef7710aacadfaa7c6c4da5a22b52f4880b2f0'
+PIN = '00a6e5dd6bb1709e817e13daec7986308cfb6d0f'
+SOURCE_SHA256 = '772d47a069c50c9bf92f6c9292668340e005a61d996651033d9af2b6474b897c'
 PATCH = Path(__file__).resolve().parent / 'patches/ramblock-publish-after-store.patch'
 
 

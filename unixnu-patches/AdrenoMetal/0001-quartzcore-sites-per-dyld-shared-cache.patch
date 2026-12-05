@@ -1,8 +1,8 @@
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index f19bab8..8f6404d 100644
+index eb6395a..f56074c 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
-@@ -97,9 +97,49 @@ static bool readTask(uintptr_t address, void *out, size_t size) {
+@@ -101,9 +101,49 @@ static bool readTask(uintptr_t address, void *out, size_t size) {
      vm_size_t got = 0;
      return vm_read_overwrite(mach_task_self(), address, size, (vm_address_t) out, &got) == KERN_SUCCESS && got == size;
  }
@@ -53,17 +53,7 @@ index f19bab8..8f6404d 100644
  // EXPERIMENT (second report onward): this display path takes plain 8-bit BGRA only, so tell the render server's display that it has neither the deep
  // (10-bit) framebuffer nor universal buffer compression. Whether the state it reads those from is the whole story is what the markers show.
  // EXPERIMENT (boot-arg fb-bgra=1): the render server's framebuffer format with every other virtualized answer left as it is.
-@@ -123,8 +163,7 @@ static bool bootArgSet(const char *key) {
-     const size_t length = strlen(key);
-     return at && (at[length] == 0 || at[length] == ' ');
- }
--[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t slide) {
--    const uintptr_t site = 0x184461928 + slide;
-+[[maybe_unused]] static unsigned patchFramebufferBranch(uintptr_t site) {
-     uint32_t word = 0;
-     if (!readTask(site, &word, sizeof word)) return 0x6E40;
-     if (word == 0xd503201f) return 0x6E42;
-@@ -397,15 +436,19 @@ static id deviceForPort(unsigned port) {
+@@ -638,15 +678,19 @@ static id deviceForPort(unsigned port) {
          setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
          setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
  #if !TARGET_OS_OSX
@@ -83,14 +73,14 @@ index f19bab8..8f6404d 100644
 +            gpu->mark(writeTask(sites->debugValues + 81 * sizeof(float) + slide, &never, sizeof never) ? 0x6E02 : 0x6EF2);
              const uint8_t off = 0;
 -            gpu->mark(writeTask(0x1e702116c + 156 + slide, &off, sizeof off) ? 0x6E03 : 0x6EF3);
--            if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1")) gpu->mark(patchFramebufferBranch(slide));
+-            if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1")) gpu->mark(patchFramebufferBranch(0x184461928 + slide));
 +            gpu->mark(writeTask(sites->debugOptions + 156 + slide, &off, sizeof off) ? 0x6E03 : 0x6EF3);
 +            if (!strcmp(getprogname(), "backboardd") && bootArgSet("fb-bgra=1"))
 +                gpu->mark(patchFramebufferBranch(sites->framebufferBranch + slide));
              // What framebuffer_pixel_format reads in the render server, once the desktop has started (other processes draw no
              // framebuffer): 0x6E20 | 1 headroom override 1, 2 threshold above 1, 4 CA_FORCE_FP16_FRAMEBUFFER (_ca_debug_options
              // 0x1e702116c + 128), 8 CA_ALLOW_EDR_MIRRORING (+ 156), 0x10 the device-is-virtualized byte (0x1e701bdd9).
-@@ -414,19 +457,21 @@ static id deviceForPort(unsigned port) {
+@@ -655,19 +699,21 @@ static id deviceForPort(unsigned port) {
              // byte, which sub_184541f10 stores once from a call with the constant CFString at 0x1e9021680; the string's text is noted
              // ("ca virtualized key ...") so the answer behind it can be found.
              static uintptr_t gSlide;

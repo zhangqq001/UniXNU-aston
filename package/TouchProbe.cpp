@@ -663,7 +663,8 @@ static void touchThread(void *, wait_result_t) {
                 }
             }
             seen = gTouchIrqEvents;
-            for (unsigned n = 0; n < 32 && !(rd32(s->tlmmIrq.va, 4) & 1); ++n) {   // every report pending now
+            unsigned drained = 0;
+            for (; drained < 32 && !(rd32(s->tlmmIrq.va, 4) & 1); ++drained) {   // every report pending now
                 native_touch_loop_step = 2;
                 struct s3910_frame frame;
                 const int rc = s3910_poll(&s->tc, &frame);
@@ -687,6 +688,8 @@ static void touchThread(void *, wait_result_t) {
                 IOSleep(20);
                 break;
             }
+            // If ATTN stayed low across 32 reads, back off briefly instead of hard-spinning CPU.
+            if (drained == 32 && !(rd32(s->tlmmIrq.va, 4) & 1)) IOSleep(4);
             // The controller reports a lift as a contact report without that contact, so a held contact needs no timeout here.
             if (failures >= 20) {fail(11, (int)native_touch_s3910[5]); break;}
             if ((++rowTick & 63) == 0) rows(*s);

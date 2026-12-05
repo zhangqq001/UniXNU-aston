@@ -1,6 +1,8 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+index 070c60b..66be102 100644
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
-@@ -306,6 +306,22 @@
+@@ -311,6 +311,22 @@ public:
      IOLockUnlock(gate);
    }
  
@@ -23,10 +25,10 @@
    bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
    bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
      if(!gate || !base || !bytes || !hash)return false;
-@@ -404,10 +420,7 @@
-   native_ram_block_bytes = logical;
-   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
-   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
+@@ -428,10 +444,7 @@ bool NativeRamBlock::start(IOService *provider)
+   }
+   OSSafeReleaseNULL(medium);
+   OSSafeReleaseNULL(characteristics);
 -  online = true;
 -  native_ram_block_ready = 1;
 -  registerService();
@@ -35,7 +37,7 @@
  }
  
  IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
-@@ -445,8 +458,7 @@
+@@ -469,8 +482,7 @@ IOReturn NativeRamBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 blo
    }
    uint64_t actual;bool noMemory=false;
    if(isBig && !direct) {
@@ -45,7 +47,7 @@
      if(buffer->getDirection()==kIODirectionIn) {
        struct SeedReadOps {
          IOMemoryDescriptor *buffer;
-@@ -643,7 +655,6 @@
+@@ -667,7 +679,6 @@ static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t
      for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
        NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
        if (!ram) continue;

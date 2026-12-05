@@ -30,12 +30,15 @@ def main():
     path = Path(sys.argv[1]) / NAME
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
+    text = data.decode()
+    if HEADER + 'new file mode 100644\n' in text:
+        print(f'{NAME}: already has new file mode 100644 ({digest[:12]})')
+        return
     if digest == FIXED:
         print(f'{NAME}: already fixed')
         return
     if digest != UPSTREAM:
         sys.exit(f'{NAME}: sha256 {digest} is neither the known upstream nor the fixed file; check whether UniXNU fixed it')
-    text = data.decode()
     if text.count(HEADER + '--- /dev/null\n') != 1:
         sys.exit(f'{NAME}: the new-file header is not where it is expected')
     text = text.replace(HEADER, HEADER + 'new file mode 100644\n', 1)
