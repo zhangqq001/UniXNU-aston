@@ -180,7 +180,7 @@ struct Levels {
 };
 Levels gLevels[3];
 uint32_t gFloorKHz;
-unsigned gBoostMs, gFrameMs, gFramePct, gPFloorPct = 35, gHispeedPct = 85, gL3Mode = 2;
+unsigned gBoostMs, gFrameMs, gFramePct, gPFloorPct = 50, gHispeedPct = 85, gL3Mode = 2;
 // sheng-cpufreq-l3=2: the L3's LUT levels in ascending frequency, as buildLevels makes them for a domain (the L3 has no turbo rows).
 Levels gL3Levels;
 void buildL3Levels() {

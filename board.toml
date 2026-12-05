@@ -128,13 +128,13 @@ kernel_args = [
   "sheng-battery=2", "sheng-adsp=2",
   # Panel brightness: DCS 0x51 to the AA551 panel over DSI0 (AstonPanel.cpp) for AppleARMBacklight.cpp, paired with appsync=1
   # (BacklightMode.m switches CoreBrightness VMBLControl -> BLControl over AppleARMBacklight).
-  "sheng-backlight=2", "appsync=1", "aston-panel-off=1",
+  "sheng-backlight=2", "appsync=1",
   # USB device-mode AppleUSBDeviceMux (05ac:12ab) over DWC3 for usbmuxd / lockdownd / idevicesyslog workflows.
   "sheng-usb=1",
   # Wi-Fi: the reference board's mainline ath12k runtime (Ath12kWifi, WifiProbe/WifiNet, wpa_supplicant) on this phone's WCN7850
   # (PCIe0, same pins and rails); firmware and this phone's board data from the root image object "Wifi" (package/WifiFirmware.c,
   # scripts/make-aston-wifi-object.py), so none of it is in the build. The kernel carries the stack only with ASTON_WIFI=1.
-  "sheng-wifi=5",
+  "sheng-wifi=5", "sheng-bluetooth=1",
   # No sheng-staged-apps: on 27 the deletable system apps come through the staged apps union, and a copy in Data makes the
   # first-boot migration install them as system app upgrades, which installd refuses ("System app upgrade is missing upgrade
   # entitlement"; iPadOS boot 6, DMLastMigrationResults success = false).
@@ -168,6 +168,8 @@ wifi_tool = "scripts/build-wifi-userspace.py"
 wifi_target = "ios27"
 wifi_launchd_cache = true
 wifi_bin_prefix = "wifi-bin"
+bluetooth_tool = "scripts/build-bluetooth-userspace.py"
+bluetooth_target = "ios27"
 # launchd loads spaceattributiond (Settings > iPhone Storage sizes) only where the device tree has /filesystems e-apfs. That property
 # also turns on Enhanced APFS in the APFS kext (new volume format, volume fixups at mount, metadata crypto), so the board does not
 # set it; the merged cache drops the requirement for this job instead (unixnu-patches/0004). Boot 9: "Service cannot be loaded on
