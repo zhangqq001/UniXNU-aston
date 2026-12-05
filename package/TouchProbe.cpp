@@ -648,13 +648,19 @@ static void touchThread(void *, wait_result_t) {
         unsigned rowTick = 0, failures = 0;
         for (;;) {
             native_touch_loop_step = 1;
-            // Wait for ATTN; while a finger is down, wake every 8 ms anyway so a missed edge never holds a contact.
-            if (irqArmed && !down) {
-                assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, 100, kMillisecondScale);
-                if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
-                else thread_block(THREAD_CONTINUE_NULL);
-            } else {
-                IOSleep(8);
+            // Wait for ATTN only when the line is idle (high). Even while a finger is down,
+            // wake immediately on the next ATTN edge instead of sleeping a fixed 8 ms; the 8 ms
+            // timeout remains as a safety net so a missed edge never holds a contact.
+            if (rd32(s->tlmmIrq.va, 4) & 1) {
+                if (irqArmed) {
+                    assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, down ? 8 : 100, kMillisecondScale);
+                    if (gTouchIrqEvents != seen || !(rd32(s->tlmmIrq.va, 4) & 1))
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                    else
+                        thread_block(THREAD_CONTINUE_NULL);
+                } else {
+                    IOSleep(down ? 4 : 8);
+                }
             }
             seen = gTouchIrqEvents;
             for (unsigned n = 0; n < 32 && !(rd32(s->tlmmIrq.va, 4) & 1); ++n) {   // every report pending now

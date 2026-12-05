@@ -36,9 +36,9 @@ IOMemoryMap *gMap;
 volatile uint32_t *gDsi;
 IOLock *gLock;
 bool gDisplayOff;
-// Default 0: AA551 is AMOLED (zero LED backlight), so page 0 + DCS 0x51 00 00 (DBV = 0) yields black standby,
-// while aston-panel-off=1 sends DCS 0x28 on level=0 (without DBV=0, since bl-min-level is 1) and DCS 0x29 on wake.
-// aston-panel-wake11=1 also issues DCS 0x11 (Sleep Out) + 20 ms before 0x29 on wake.
+// Default 0: AA551 is AMOLED with qcom,mdss-dsi-bl-min-level = 1 (DBV=0 locks the panel dark on wake), so level=0 skips
+// sending DBV=0 and relies on the solid-black blank frame for 0-emission standby, keeping wake instant and reliable.
+// aston-panel-off=1 sends DCS 0x28 on level=0 and DCS 0x29 on wake; aston-panel-wake11=1 adds DCS 0x11 + 20 ms before 0x29.
 unsigned gPanelOffCmd = 0;
 unsigned gWakeSleepOut = 0;
 
@@ -126,8 +126,8 @@ extern "C" int aston_panel_level(uint32_t level) {
             rc = sendPacket(&off, 1);
             if (!rc) gDisplayOff = true;
         }
-    } else {
-        if (level > 0 && gDisplayOff) {
+    } else if (level > 0) {
+        if (gDisplayOff) {
             if (gWakeSleepOut) {
                 const uint32_t slpout = shortHeader(0x11);
                 rc = sendPacket(&slpout, 1);

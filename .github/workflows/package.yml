@@ -282,9 +282,9 @@ jobs:
         # (sheng-rerun-migration=1, aston-migration-rerun.patch) are out of the menu; the kernel still takes their arguments.
         run: |
           python3 UniXNU-aston/scripts/aston-payload-menu.py "$WORK/payload/payload.img" \
+            --variant "xnu-idle3|iOS deep idle (cooler CPU)|armcpu-idle=3" \
             --variant "xnu-120hz|iOS 120Hz (high refresh)|vsync=120" \
-            --variant "xnu-wake11|iOS wake11 (0x28+0x11+0x29)|aston-panel-off=1 aston-panel-wake11=1 log-display=1 log-power=1" \
-            --variant "xnu-diag|iOS diag (full GPU/BT/WiFi logs)|log-gpu=1 log-display=1 log-power=1 log-bluetooth=2 log-wifi=1 boot-ui-trace=1"
+            --variant "xnu-diag|iOS diag (full logs)|log-gpu=1 log-display=1 log-power=1 log-input=1 log-bluetooth=2 log-wifi=1"
       - uses: actions/cache/save@v4
         if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
         with:

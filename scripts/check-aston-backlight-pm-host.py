@@ -832,12 +832,11 @@ static void runDisplayPmTests() {
     flushWorkLoopTimers();
     assert(aston_panel_stats[6] == 0);
 
-    // 2. Sleep via PM(0) with zero CoreBrightness calls: drives panel to 0 (2 packets, NO DCS 0x28!)
+    // 2. Sleep via PM(0) with zero CoreBrightness calls: level=0 skips DBV=0 (bl-min-level=1; 0 packets sent, blank frame standby!)
     native_legacy_pm_observed(4, kIOReturnSuccess, 0);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 0);
-    assert(aston_panel_stats[6] == 2);                // default gPanelOffCmd == 0 -> only 2 packets (page 0 + DCS 0x51)
-    assert(gMockDsiRegs[0x17c / 4] == 0xff000051u);   // kTpgInit last word is DCS 0x51 00 00
+    assert(aston_panel_stats[6] == 0);                // default gPanelOffCmd == 0 -> level=0 skips DSI writes (no DBV=0 lockup)
     assert(readPublishedBrightness(gRegisteredBacklight) == 1638);
 
     // 3. Exact boot3-phase3-diag scenario: CoreBrightness ALSO sends brightness=0 during sleep, then 401 ms later PM(1) with NO setProperties(>0)
@@ -849,7 +848,7 @@ static void runDisplayPmTests() {
     native_legacy_pm_observed(4, kIOReturnSuccess, 1);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 1638);
-    assert(aston_panel_stats[6] == 4);                // +2 packets for wake (page 0 + DCS 0x51 06 66)
+    assert(aston_panel_stats[6] == 2);                // +2 packets for wake (page 0 + DCS 0x51 06 66)
     assert(gMockDsiRegs[0x17c / 4] == 0xff660651u);   // DCS 0x51 0x06 0x66
     assert(readPublishedBrightness(gRegisteredBacklight) == 1638);
 
@@ -858,21 +857,21 @@ static void runDisplayPmTests() {
     sendBrightnessProp(gRegisteredBacklight, 0);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 1638);
-    assert(aston_panel_stats[6] == 4);
+    assert(aston_panel_stats[6] == 2);
 
-    // 5. However, genuine PM(0) arriving only 50 ms after wake must STILL blank immediately!
+    // 5. However, genuine PM(0) arriving only 50 ms after wake must STILL blank immediately (skipping DBV=0)!
     gNowNs += 10'000'000ull;
     native_legacy_pm_observed(4, kIOReturnSuccess, 0);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 0);
-    assert(aston_panel_stats[6] == 6);
+    assert(aston_panel_stats[6] == 2);
 
     // 6. Slider update while display is sleeping must save new level without lighting panel until PM(1)
     gNowNs += 500'000'000ull;
     sendBrightnessProp(gRegisteredBacklight, 2400);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 0);
-    assert(aston_panel_stats[6] == 6);
+    assert(aston_panel_stats[6] == 2);
     assert(readPublishedBrightness(gRegisteredBacklight) == 2400);
 
     // Wake restores new slider level 2400 (0x0960) even without new setProperties
@@ -880,15 +879,15 @@ static void runDisplayPmTests() {
     native_legacy_pm_observed(4, kIOReturnSuccess, 1);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 2400);
-    assert(aston_panel_stats[6] == 8);
+    assert(aston_panel_stats[6] == 4);
     assert(gMockDsiRegs[0x17c / 4] == 0xff600951u); // DCS 0x51 0x09 0x60
 
-    // 7. After >= 350 ms awake, CoreBrightness setProperties(0) can dim to 0 without overwriting saved level
+    // 7. After >= 350 ms awake, CoreBrightness setProperties(0) can dim to 0 (no DBV=0 write) without overwriting saved level
     gNowNs += 350'000'000ull;
     sendBrightnessProp(gRegisteredBacklight, 0);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 0);
-    assert(aston_panel_stats[6] == 10);
+    assert(aston_panel_stats[6] == 4);
     assert(readPublishedBrightness(gRegisteredBacklight) == 2400);
 
     // Clean full cycle: sleep while dimmed -> wake restores 2400
@@ -896,11 +895,12 @@ static void runDisplayPmTests() {
     native_legacy_pm_observed(4, kIOReturnSuccess, 0);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 0);
-    // forceNextWrite=false? Wait: here handleDisplayPower(false) sets forceNextWrite=true, so it sends 0 safely
+    // forceNextWrite=true restores 2400 safely on wake
     gNowNs += 500'000'000ull;
     native_legacy_pm_observed(4, kIOReturnSuccess, 1);
     flushWorkLoopTimers();
     assert(aston_panel_stats[9] == 2400);
+    assert(aston_panel_stats[6] == 6);
 
     puts("PASS [1/4]: AstonPanel default + LegacyDisplay PM <-> AppleARMBacklight synchronization & wake guard");
 }

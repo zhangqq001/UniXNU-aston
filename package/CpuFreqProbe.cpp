@@ -179,8 +179,8 @@ struct Levels {
     uint32_t khz[kLutEntries];
 };
 Levels gLevels[3];
-uint32_t gFloorKHz;
-unsigned gBoostMs, gFrameMs, gFramePct, gPFloorPct = 50, gHispeedPct = 85, gL3Mode = 2;
+uint32_t gFloorKHz, gEFloorKHz = 768000;
+unsigned gBoostMs, gFrameMs, gFramePct, gPFloorPct = 35, gHispeedPct = 85, gL3Mode = 2;
 // sheng-cpufreq-l3=2: the L3's LUT levels in ascending frequency, as buildLevels makes them for a domain (the L3 has no turbo rows).
 Levels gL3Levels;
 void buildL3Levels() {
@@ -211,9 +211,10 @@ void buildLevels(unsigned d) {
         while (at > 0 && l.khz[at - 1] > khz) {l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at;}
         l.khz[at] = khz; l.index[at] = (uint8_t)i; ++l.count;
     }
-    // Drop the levels under the floor, keeping at least the highest.
+    // Drop the levels under the floor (keep E-cores >= gEFloorKHz), keeping at least the highest.
+    const uint32_t floorKHz = (d == 0 && gEFloorKHz > gFloorKHz) ? gEFloorKHz : gFloorKHz;
     unsigned first = 0;
-    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;
+    while (first + 1 < l.count && l.khz[first] < floorKHz) ++first;
     for (unsigned i = first; i < l.count; ++i) {l.khz[i - first] = l.khz[i]; l.index[i - first] = l.index[i];}
     l.count -= first;
 }
@@ -382,10 +383,11 @@ extern "C" void sheng_cpufreq_poll(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, boostMs = 500, frameMs = 250, framePct = 60;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 600, frameMs = 250, framePct = 60;
     PE_parse_boot_argn("sheng-cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("sheng-cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("sheng-cpufreq-min", &minMHz, sizeof(minMHz));
+    PE_parse_boot_argn("sheng-cpufreq-e-min", &eMinMHz, sizeof(eMinMHz));
     PE_parse_boot_argn("sheng-cpufreq-boost-ms", &boostMs, sizeof(boostMs));
     PE_parse_boot_argn("sheng-cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     gBoostMs = boostMs;
@@ -393,6 +395,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     gFrameMs = frameMs;
     gFramePct = framePct > 100 ? 100 : framePct;
     gFloorKHz = minMHz * 1000;
+    gEFloorKHz = eMinMHz * 1000;
     PE_parse_boot_argn("sheng-cpufreq-pfloor-pct", &gPFloorPct, sizeof(gPFloorPct));
     PE_parse_boot_argn("sheng-cpufreq-hispeed-pct", &gHispeedPct, sizeof(gHispeedPct));
     PE_parse_boot_argn("sheng-cpufreq-l3", &gL3Mode, sizeof(gL3Mode));
