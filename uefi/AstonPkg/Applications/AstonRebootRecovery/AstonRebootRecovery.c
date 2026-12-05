@@ -1,5 +1,5 @@
 /** @file
-  AstonRebootRecovery: switch active slot to Slot B and reboot to TWRP Recovery.
+  AstonRebootRecovery: switch active slot to Slot A (Android) and reboot to Recovery.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -23,9 +23,9 @@ UefiMain (
 
   UpdatedLuns    = 0;
   UpdatedEntries = 0;
-  Status         = AstonSwitchToSlotB (&UpdatedLuns, &UpdatedEntries);
+  Status         = AstonSwitchToSlotA (&UpdatedLuns, &UpdatedEntries);
   Print (
-    L"AstonRebootRecovery: slot B -> %r (LUNs=%u, entries=%u), rebooting to recovery...\n",
+    L"AstonRebootRecovery: slot A -> %r (LUNs=%u, entries=%u), rebooting to recovery...\n",
     Status,
     UpdatedLuns,
     UpdatedEntries

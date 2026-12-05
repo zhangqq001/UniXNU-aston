@@ -226,7 +226,7 @@ def main():
             for spec in args.variant:
                 vid, title, edits = spec.split('|', 2)
                 out += table('[entry]', dict(entry, id=vid, title=title, args=edit_args(entry['args'], edits))) + '\n'
-    out += table('[entry]', {'id': 'slot-b', 'title': 'Switch to slot B', 'type': 'efi', 'path': SLOT_SWITCH}) + '\n'
+    out += table('[entry]', {'id': 'slot-b', 'title': 'Switch to Android (Slot A)', 'type': 'efi', 'path': SLOT_SWITCH}) + '\n'
     out += table('[entry]', {'id': 'recovery', 'title': 'Reboot to TWRP Recovery', 'type': 'efi', 'path': RECOVERY_SWITCH}) + '\n'
     out += table('[entry]', {'id': 'fastboot', 'title': 'Reboot to Fastboot', 'type': 'efi', 'path': FASTBOOT_SWITCH}) + '\n'
     out += table('[entry]', {'id': 'shutdown', 'title': 'Power off', 'type': 'action', 'action': 'shutdown'})

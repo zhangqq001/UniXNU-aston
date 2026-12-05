@@ -1,5 +1,5 @@
 /** @file
-  AstonSlotSwitch: switch active slot to Slot B (ColorOS) and cold/warm reboot.
+  AstonSlotSwitch: switch active slot to Slot A (Android) and cold/warm reboot.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -23,9 +23,9 @@ UefiMain (
 
   UpdatedLuns    = 0;
   UpdatedEntries = 0;
-  Status         = AstonSwitchToSlotB (&UpdatedLuns, &UpdatedEntries);
+  Status         = AstonSwitchToSlotA (&UpdatedLuns, &UpdatedEntries);
   Print (
-    L"AstonSlotSwitch: slot B switch -> %r (LUNs=%u, entries=%u)\n",
+    L"AstonSlotSwitch: slot A (Android) switch -> %r (LUNs=%u, entries=%u)\n",
     Status,
     UpdatedLuns,
     UpdatedEntries

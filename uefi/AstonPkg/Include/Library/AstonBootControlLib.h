@@ -52,7 +52,7 @@ AstonGetBootLu (
 
 EFI_STATUS
 EFIAPI
-AstonSwitchToSlotB (
+AstonSwitchToSlotA (
   OUT UINT32  *UpdatedLuns OPTIONAL,
   OUT UINT32  *UpdatedEntries OPTIONAL
   );

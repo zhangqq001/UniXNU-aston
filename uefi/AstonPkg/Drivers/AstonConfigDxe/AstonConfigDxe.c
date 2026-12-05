@@ -179,7 +179,7 @@ STATIC CONST CHAR8  mFallbackToml[] =
   "rotate = 0\n\n"
   "[[entry]]\n"
   "id = \"slot-b\"\n"
-  "title = \"Switch to slot B (ColorOS)\"\n"
+  "title = \"Switch to Android (Slot A)\"\n"
   "type = \"efi\"\n"
   "path = \"fv:7C4F0B9E-3D2A-4B61-9E85-2F6A1C0D7B43\"\n\n"
   "[[entry]]\n"
