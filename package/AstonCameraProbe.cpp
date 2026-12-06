@@ -23,6 +23,9 @@ constexpr uint32_t kGccAhb = 0x004, kGccXo = 0x028, kTitanGdsc = 0x14058;
 constexpr uint32_t kMclk2Rcg = 0x15260, kMclk2Branch = 0x1538c;
 constexpr uint32_t kClockOff = 1u << 31, kPowerOn = 1u << 31, kGpioOutput = 1u << 9;
 constexpr uint32_t kGdscUp = 1u << 16, kGdscDown = 1u << 15;
+// The Kalama Android clock driver declares hardware clock gating on bit 1
+// of GCC_CAMERA_AHB_CBCR. CLK_OFF can be high while the bus is idle.
+constexpr uint32_t kCameraAhbHwCg = 1u << 1;
 constexpr uint8_t kImx890 = 0x1a;
 constexpr uint16_t kChipIdRegister = 0x0016, kExpectedChipId = 0x0890;
 
@@ -221,11 +224,13 @@ struct SensorPower {
         const bool xoRequested = requestBranch(kGccXo, oldGccXo, changedGccXo);
         const bool ahbRequested = requestBranch(kGccAhb, oldGccAhb, changedGccAhb);
         const bool xoActive = xoRequested && gcc.wait(kGccXo, kClockOff, 0);
-        const bool ahbActive = ahbRequested && gcc.wait(kGccAhb, kClockOff, 0);
+        const bool ahbActive = ahbRequested
+            && ((gcc.read(kGccAhb) & kCameraAhbHwCg) || gcc.wait(kGccAhb, kClockOff, 0));
         aston_camera_probe_stats[7] = static_cast<int32_t>(gcc.read(kGccAhb));
         aston_camera_probe_stats[8] = static_cast<int32_t>(gcc.read(kGccXo));
         if (!xoActive) return -72;
         if (!ahbActive) return -73;
+        IODelay(10);
         oldGdsc = cam.read(kTitanGdsc);
         const uint32_t gdscConfig = cam.read(kTitanGdsc + 4);
         aston_camera_probe_stats[3] = static_cast<int32_t>(oldGdsc);

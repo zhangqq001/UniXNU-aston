@@ -521,6 +521,7 @@ findings = [
     "Android tracefs recorded the rear probe enabling 1.8 V VIO, 2.8 V VANA, the 1.8 V custom rail, 1.104 V VDIG, VAF and the 2.8 V custom rail in that order. It then enabled the Titan power domain, MCLK2 and CCI0.",
     "The XNU diagnostic selects the 19.2 MHz MCLK2 source and repeats the chip ID read on the CCI0 pins in GPIO open-drain mode. It powers the sensor down and restores the pin and clock settings after the check.",
     "The first XNU boot returned camera probe stage -7 with cleanup complete and zero bus attempts. The clock check now reports the GCC branch snapshots, Titan CFG_GDSCR status and MCLK2 state separately.",
+    "The second XNU boot returned stage -73. GCC camera AHB read 0x80000003 and XO read 0x00000001, with zero bus attempts and complete cleanup. The Kalama clock driver identifies bit 1 of the AHB register as hardware gating. The probe accepts an enabled hardware-gated AHB clock and polls CLK_OFF for software-gated operation.",
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
     "The Aston XNU target has no CAMSS capture driver or iOS camera provider.",
 ]
@@ -704,6 +705,11 @@ result = "Implementation and configuration described in this section"
 kind = "source"
 reference = "package/AstonCameraProbe.cpp"
 result = "The opt-in camera probe reports the failed stage or chip ID and the clock register readbacks in IORegistry and the retained boot log."
+
+[[area.evidence]]
+kind = "source"
+reference = "https://github.com/oppo-source/android_kernel_oppo_sm8550/blob/43de4a0d7c608e9c41e1f0bfcf5a52d6d449be98/drivers/clk/qcom/gcc-kalama.c"
+result = "The Kalama camera AHB clock is a critical branch with enable on bit 0 and hardware gating on bit 1 of register 0x26004."
 
 
 [[area.evidence]]
