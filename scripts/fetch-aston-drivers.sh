@@ -30,5 +30,6 @@ apply_driver_patch() {
 }
 apply_driver_patch "$DEV/drivers/QcomDwc3" "$DEV/patches/drivers/QcomDwc3-aston-usb2-smmu.patch"
 apply_driver_patch "$DEV/drivers/ShengHidInput" "$DEV/patches/drivers/ShengHidInput-touch-split.patch"
+apply_driver_patch "$DEV/drivers/ShengHidInput" "$DEV/patches/drivers/ShengHidInput-contact-changes.patch"
 # Ath12kWifi's own source fetch needs pattern-mode sparse checkouts (scripts/prefetch-ath12k-sources.py).
 python3 "$DEV/scripts/prefetch-ath12k-sources.py" "$DEV/drivers/Ath12kWifi"

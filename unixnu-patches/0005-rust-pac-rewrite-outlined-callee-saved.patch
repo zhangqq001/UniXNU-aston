@@ -1,0 +1,48 @@
+diff --git a/scripts/rust-pac-rewrite.py b/scripts/rust-pac-rewrite.py
+index 04ab243..b32cea0 100755
+--- a/scripts/rust-pac-rewrite.py
++++ b/scripts/rust-pac-rewrite.py
+@@ -441,7 +441,7 @@ def verify_tail_call_br(
+     if cur < sym_start:
+         if 0 <= tracked <= 7:
+             return 'leaf_arg'
+-        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 17:
++        if 'OUTLINED_FUNCTION_' in sym_name and 0 <= tracked <= 28 and tracked != 18:
+             return 'outlined_tail_call'
+     return None
+ 
+@@ -496,8 +496,11 @@ def rewrite_image_bytes(
+                     )
+                 tc_reason = verify_tail_call_br(data, pc, reg, address, name, vmaddr, fileoff)
+                 if tc_reason is None:
++                    lo = max(address, pc - 24)
++                    hi = min(sym_end, pc + 8)
++                    insns_hex = ' '.join(f'{read_word(data, p, vmaddr, fileoff):08x}' for p in range(lo, hi, 4))
+                     raise RuntimeError(
+-                        f'FAIL-CLOSED: unclassified br x{reg} at {pc:#x} in {name} [{address:#x}..{sym_end:#x})'
++                        f'FAIL-CLOSED: unclassified br x{reg} at {pc:#x} in {name} [{address:#x}..{sym_end:#x}) insns[{lo:#x}..{hi:#x}]={insns_hex}'
+                     )
+ 
+             target = tramp[reg]
+diff --git a/scripts/test-rust-pac-rewrite.py b/scripts/test-rust-pac-rewrite.py
+index 2c484ea..16960bf 100755
+--- a/scripts/test-rust-pac-rewrite.py
++++ b/scripts/test-rust-pac-rewrite.py
+@@ -209,4 +209,17 @@ c = mod.rewrite_image_bytes(buf_dice, syms_dice, {1}, 0x1000, 0x3000, 0, 0, secs
+ a = mod.audit_no_rewritten_jump_tables(buf_dice, syms_dice, {1}, 0x1000, 0x3000, 0, 0, secs_dice, data_in_code=[(base + 4, base + 8)])
+ assert c == {'blr': 0, 'br': 0, 'jump_table': 0} and a == {'preserved_jt': 0, 'rewritten_br': 0, 'rewritten_blr': 0}
+ 
++# 10. MachineOutliner tail-call helpers using callee-saved registers (e.g., x23) are rewritten, while non-outlined br x23 still fails closed.
++buf_out, syms_out, secs_out = make_env([enc_mov_x(0, 19), enc_mov_x(1, 20), enc_br(23)], sym_name='_OUTLINED_FUNCTION_38')
++c = mod.rewrite_image_bytes(buf_out, syms_out, {1}, 0x1000, 0x3000, 0, 0, secs_out)
++a = mod.audit_no_rewritten_jump_tables(buf_out, syms_out, {1}, 0x1000, 0x3000, 0, 0, secs_out)
++assert c == {'blr': 0, 'br': 1, 'jump_table': 0}, c
++assert a == {'preserved_jt': 0, 'rewritten_br': 1, 'rewritten_blr': 0}, a
++buf_non_out, syms_non_out, secs_non_out = make_env([enc_nop(), enc_br(23)], sym_name='_rust_fn')
++try:
++    mod.rewrite_image_bytes(buf_non_out, syms_non_out, {1}, 0x1000, 0x3000, 0, 0, secs_non_out)
++    raise AssertionError('Expected fail-closed error for non-outlined br x23')
++except RuntimeError as exc:
++    assert 'insns[' in str(exc), exc
++
+ print('PASS: all rust-pac-rewrite.py unit tests (ldrb/ldrh/ldrsw JT, 5 tail-call classes, PAC hint guard, adrp-between-adr-ldrh, broken-JT fail-closed, lJTI/LC_DATA_IN_CODE audit parity)')

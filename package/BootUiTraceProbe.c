@@ -389,7 +389,8 @@ int proc_rele(proc_t);
 task_t proc_task(proc_t);
 void proc_iterate(unsigned,int (*)(proc_t,void *),void *,int (*)(proc_t,void *),void *);
 void *IOMallocAligned(vm_size_t,vm_offset_t);
-#define CS_TARGETS 2
+enum { CS_BACKBOARDD, CS_SPRINGBOARD, CS_PREFERENCES, CS_TARGETS };
+enum { CS_BASE_TARGETS = CS_PREFERENCES };
 #define CS_RING 262144   // BootDiagExport.c ClientRing
 struct cs_rec {uint64_t abs;int32_t pid;uint16_t state;int16_t pri;uint32_t cs;int32_t peer;uint64_t cpu,wait,frames[11];};
 _Static_assert(sizeof(struct cs_rec)==128,"client sample");
@@ -473,8 +474,9 @@ volatile uint32_t boot_client_count;
 struct cs_target boot_client_targets[32];
 volatile unsigned boot_client_target_count;
 // The render server and its main client. In backboardd the sampled threads are the Metal frontend's render (1), encode (2) and
-// completion (3) threads (NativeGpuThreadTargets); state carries the role in bits 12-13. Other processes are seen through the CPU time pass.
-static const char *const cs_names[CS_TARGETS]={"backboardd","SpringBoard"};
+// completion (3) threads (NativeGpuThreadTargets); state carries the role in bits 12-13. Settings is an opt-in client.
+static const char *const cs_names[CS_TARGETS]={"backboardd","SpringBoard","Preferences"};
+static unsigned cs_target_count=CS_BASE_TARGETS;
 #define CS_ROLES 3
 static task_t cs_task[CS_TARGETS],cs_found_task[CS_TARGETS];
 static int cs_pid[CS_TARGETS],cs_found_pid[CS_TARGETS];
@@ -484,18 +486,23 @@ static uint32_t cs_last_cs[CS_TARGETS][CS_ROLES],cs_last_tick[CS_TARGETS][CS_ROL
 static uint16_t cs_last_state[CS_TARGETS][CS_ROLES];
 static unsigned cs_started;
 
+static unsigned cs_index(const char *name) {
+ for(unsigned i=0;i<cs_target_count;++i) {
+  const char *target=cs_names[i];
+  if(i==CS_PREFERENCES ? !strcmp(name,target) : !strncmp(name,target,strlen(target)))return i;
+ }
+ return CS_TARGETS;
+}
 static int cs_select(proc_t p,void *arg) {
- (void)arg;const char *name=proc_best_name(p);
- for(unsigned i=0;i<CS_TARGETS;++i)if(!strncmp(name,cs_names[i],strlen(cs_names[i])))return 1;
- return 0;
+ (void)arg;
+ return cs_index(proc_best_name(p))!=CS_TARGETS;
 }
 static int cs_found(proc_t p,void *arg) {
- (void)arg;const char *name=proc_best_name(p);
- for(unsigned i=0;i<CS_TARGETS;++i) {
-  if(strncmp(name,cs_names[i],strlen(cs_names[i])) || cs_found_task[i])continue;
+ (void)arg;
+ const unsigned i=cs_index(proc_best_name(p));
+ if(i!=CS_TARGETS && !cs_found_task[i]) {
   task_t task=proc_task(p);
   if(task){task_reference(task);cs_found_task[i]=task;cs_found_pid[i]=proc_pid(p);}
-  break;
  }
  return 0;   // PROC_RETURNED
 }
@@ -520,7 +527,7 @@ static void cs_note_target(task_t task,int pid,const char *name) {
 static void cs_refresh(void) {
  memset(cs_found_task,0,sizeof(cs_found_task));memset(cs_found_pid,0,sizeof(cs_found_pid));
  proc_iterate((1U<<0)|(1U<<2),cs_found,NULL,cs_select,NULL);
- for(unsigned i=0;i<CS_TARGETS;++i) {
+ for(unsigned i=0;i<cs_target_count;++i) {
   if(cs_task[i])task_deallocate(cs_task[i]);
   cs_task[i]=cs_found_task[i];cs_pid[i]=cs_found_pid[i];
   if(cs_task[i])cs_note_target(cs_task[i],cs_pid[i],cs_names[i]);
@@ -584,7 +591,8 @@ static void cs_sample(unsigned slot,unsigned role) {
  struct bt_entry e;memset(&e,0,sizeof(e));
  bool got=false;int running_cpu=-1;
  thread_t thread=(thread_t)queue_first(&task->threads);
- const bool server=!strcmp(cs_names[slot],"backboardd");
+ const bool server=slot==CS_BACKBOARDD;
+ const bool profile=cs_profile && slot==CS_SPRINGBOARD;
  const uint64_t render=server && &native_gpu_role_thread?native_gpu_role_thread((uint32_t)cs_pid[slot],role):0;
  if(server && role>1 && !render){task_unlock(task);vm_map_deallocate(map);if(space)is_release(space);return;}
  if(render) {
@@ -593,7 +601,7 @@ static void cs_sample(unsigned slot,unsigned role) {
   if(role>1 && (queue_end(&task->threads,(queue_entry_t)thread) || thread->thread_id!=render)){task_unlock(task);vm_map_deallocate(map);if(space)is_release(space);return;}
  }
  if(!queue_end(&task->threads,(queue_entry_t)thread)) {
-  if(cs_profile && !server)boot_latency_sb_target(thread->thread_id);
+  if(profile)boot_latency_sb_target(thread->thread_id);
   bool irq=ml_set_interrupts_enabled(false);
   if(simple_lock_try(&thread->sched_lock,&thread_lck_grp)) {
    r.state=(uint16_t)thread->state;if(render && thread->thread_id==render)r.state|=(uint16_t)(role<<12);if(thread_get_runq(thread)!=PROCESSOR_NULL)r.state|=0x8000;
@@ -614,8 +622,8 @@ static void cs_sample(unsigned slot,unsigned role) {
  task_unlock(task);
  r.abs=mach_absolute_time();r.pid=cs_pid[slot];r.peer=-1;
  const bool attempt=cs_exact_enabled && running_cpu>=0 && (!cs_profile || !server);
- const uint64_t probe_start=cs_profile && attempt ? mach_absolute_time() : 0;
- const bool exact=attempt && cs_exact(thread,running_cpu,&e,&r,cs_profile && &sheng_pmu_fixup && sheng_pmu_fixup);
+ const uint64_t probe_start=profile && attempt ? mach_absolute_time() : 0;
+ const bool exact=attempt && cs_exact(thread,running_cpu,&e,&r,profile && &sheng_pmu_fixup && sheng_pmu_fixup);
  if(probe_start){
   uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-probe_start,&ns);
   ++sb_probe_attempts;sb_probe_exact+=exact;sb_probe_total+=ns;
@@ -756,7 +764,7 @@ static void cs_wait_task(task_t task,int pid) {
   if(e->trap==UINT64_MAX-46)lookup_peer(e,space);
   boot_latency_waiter(pid,r->tid,r->state,r->wait,r->switches,e->peer,e->peer_code,e->error,frames,r->kernel);
   if(e->peer>0 && e->peer!=pid) {
-   bool known=false;for(unsigned n=0;n<CS_TARGETS;++n)if(cs_pid[n]==e->peer)known=true;
+   bool known=false;for(unsigned n=0;n<CS_BASE_TARGETS;++n)if(cs_pid[n]==e->peer)known=true;
    if(!known && cs_wait_peers[0]!=e->peer && cs_wait_peers[1]!=e->peer)cs_wait_peers[cs_wait_peer_next++&1]=e->peer;
   }
  }
@@ -764,7 +772,7 @@ static void cs_wait_task(task_t task,int pid) {
  if(space)is_release(space);vm_map_deallocate(map);
 }
 static void cs_waiters(void) {
- for(unsigned i=0;i<CS_TARGETS;++i)if(cs_task[i] && (!strcmp(cs_names[i],"backboardd") || !strcmp(cs_names[i],"SpringBoard")))cs_wait_task(cs_task[i],cs_pid[i]);
+ for(unsigned i=0;i<CS_BASE_TARGETS;++i)if(cs_task[i])cs_wait_task(cs_task[i],cs_pid[i]);
  int peers[2]={cs_wait_peers[0],cs_wait_peers[1]};
  for(unsigned i=0;i<2;++i)if(peers[i]>0) {
   proc_t proc=proc_find(peers[i]);if(!proc)continue;
@@ -784,7 +792,9 @@ static void cs_thread(void *arg,wait_result_t result) {
   }
   if(tick%25==0){cs_refresh();cs_ptime_pass();cs_hot_samples();cs_waiters();}   // every 100 ms: an app's launch shows within that
   cs_tick=tick;
-  for(unsigned i=0;i<CS_TARGETS;++i)for(unsigned role=1;role<=(strcmp(cs_names[i],"backboardd")?1u:CS_ROLES);++role)cs_sample(i,role);
+  for(unsigned i=0;i<CS_BASE_TARGETS;++i)for(unsigned role=1;role<=(i==CS_BACKBOARDD?CS_ROLES:1u);++role)cs_sample(i,role);
+  // Sample the Settings main thread at a lower rate to limit additional cross-calls.
+  if(cs_target_count>CS_PREFERENCES && tick%4==0)cs_sample(CS_PREFERENCES,1);
   if(boot_cpu_ring) {
    struct cs_cpu c;memset(&c,0,sizeof(c));c.abs=mach_absolute_time();
    for(int cpu=0;cpu<8;++cpu) {
@@ -800,6 +810,8 @@ static void cs_thread(void *arg,wait_result_t result) {
 }
 void boot_client_sampler_start(void) {
  if(__atomic_exchange_n(&cs_started,1,__ATOMIC_ACQUIRE))return;
+ unsigned keyboard=0;
+ if(PE_parse_boot_argn("cs-keyboard",&keyboard,sizeof(keyboard)) && keyboard==1)cs_target_count=CS_TARGETS;
  PE_parse_boot_argn("cs-profile",&cs_profile,sizeof(cs_profile));
  if(cs_profile && &sheng_pmu_fixup)sheng_pmu_fixup=sb_pmu_fixup;
  PE_parse_boot_argn("cs-exact",&cs_exact_enabled,sizeof(cs_exact_enabled));

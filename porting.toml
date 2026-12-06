@@ -637,6 +637,11 @@ reference = "package/BootUiTraceProbe.c"
 result = "CLI1 header flag 1 identifies exact user-mode samples with the interrupting CPU ID in the wait field. The target CPU records its own timestamp, PC, LR and FP. CPF1 records the policy vote and EPSS domain state per governor window."
 
 [[area.evidence]]
+kind = "source"
+reference = "package/BootUiTraceProbe.c"
+result = "When sheng-diag=1 starts the client sampler, cs-keyboard=1 adds the Settings main thread to kernel.client.bin once every four sampler iterations. The Settings samples use the same timestamps and stack format as the existing targets. SpringBoard profiling counters still track only SpringBoard. A device trace with this option remains pending."
+
+[[area.evidence]]
 kind = "host"
 reference = "https://github.com/UniXNU/UniXNU-sheng/blob/689400177f93219a38bd7cf5ae2e9f5782adc594/scripts/check-boot-ui-trace.py"
 command = "python3 scripts/check-boot-ui-trace.py"
