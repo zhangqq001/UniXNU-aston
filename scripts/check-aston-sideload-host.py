@@ -82,6 +82,7 @@ static void test_http_and_validation(void) {
     sideload_json_escape("a\"b\\c\n\t", jbuf, sizeof(jbuf));
     assert(strcmp(jbuf, "a\\\"b\\\\c\\n\\t") == 0);
     assert(strstr(sideload_index_html(), "/api/system-apps/repair") != NULL);
+    assert(strstr(sideload_index_html(), "id=\"cameraLine\"") != NULL);
 }
 
 static void test_streaming(const char *tmp_dir) {
@@ -257,7 +258,11 @@ def main():
         subprocess.run([str(exe), str(work)], check=True)
         run_cli_mock_test(work)
 
-        # On macOS CI runners with Xcode iPhoneOS SDK, syntax-and-warning check SideloadDaemon.m too.
+        bw_text = (ROOT / "scripts/build-wifi-userspace.py").read_text()
+        for needle in ('"ProcessType": "Interactive"', '"com.apple.private.memorystatus": True', "UniXNUSideload.ipa", "SideloadApp.m"):
+            assert needle in bw_text, f"missing {needle} in build-wifi-userspace.py"
+
+        # On macOS CI runners with Xcode iPhoneOS SDK, syntax-and-warning check SideloadDaemon.m and SideloadApp.m too.
         if sys.platform == "darwin" and shutil.which("xcrun"):
             sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], capture_output=True, text=True)
             if sdk.returncode == 0 and sdk.stdout.strip():
@@ -268,7 +273,14 @@ def main():
                     "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "scripts/sideload"),
                     str(ROOT / "scripts/sideload/SideloadDaemon.m"), "-o", str(obj),
                 ], check=True)
-                print("SideloadDaemon.m arm64e iOS compile check passed.")
+                app_obj = work / "SideloadApp.o"
+                subprocess.run([
+                    "xcrun", "clang", "-c", "-target", "arm64e-apple-ios27.0",
+                    "-isysroot", sdk.stdout.strip(), "-fobjc-arc", "-O2",
+                    "-Wall", "-Wextra", "-Werror",
+                    str(ROOT / "scripts/sideload/SideloadApp.m"), "-o", str(app_obj),
+                ], check=True)
+                print("SideloadDaemon.m and SideloadApp.m arm64e iOS compile check passed.")
     print("check-aston-sideload-host: ALL PASSED")
 
 

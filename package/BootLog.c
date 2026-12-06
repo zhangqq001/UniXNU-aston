@@ -526,6 +526,17 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              t ? t[0] : 0, t ? t[1] : 0, t ? t[2] : 0);
     at = put(out, at, cap, row, sizeof row);
   }
+  if (&native_backlight_stats) {
+    char row[180];
+    snprintf(row, sizeof row, "[aston-bl] st=%d req=%d lvl=%d goal=%d fade=%d runs=%d fades=%d err=%d",
+             native_backlight_stats[0], native_backlight_stats[1], native_backlight_stats[2],
+             &native_backlight_request ? native_backlight_request[0] : -1,
+             &native_backlight_request ? native_backlight_request[1] : -1,
+             &native_backlight_request ? native_backlight_request[2] : -1,
+             &native_backlight_request ? native_backlight_request[3] : -1,
+             native_backlight_stats[9]);
+    at = put(out, at, cap, row, sizeof row);
+  }
   // The root image object "Wifi" (WifiFirmware.c): state (1 header valid; -1 no object, -2 read, -3 magic or count, -4 header digest),
   // files in it, files served, digest mismatches, last error.
   if (&aston_wifi_object_stats) {
@@ -1923,7 +1934,11 @@ static size_t log_groups_filter(char *text, size_t length) {
     size_t end = in; while (end < length && text[end] != '\n') ++end;
     const size_t line = end - in + (end < length ? 1 : 0);
     if (text[in] == '[') {
-      keep = !strncmp(text + in, "[panic]", 7) || (log_group_on >> log_tag_group(text + in + 1)) & 1;
+      keep = !strncmp(text + in, "[panic]", 7)
+          || !strncmp(text + in, "[aston]", 7)
+          || !strncmp(text + in, "[aston-bl]", 10)
+          || !strncmp(text + in, "[aston-camera]", 14)
+          || ((log_group_on >> log_tag_group(text + in + 1)) & 1);
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}
     in += line;

@@ -7,8 +7,11 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import zipfile
+import zlib
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -82,6 +85,7 @@ sideload_entitlements.write_bytes(plistlib.dumps({
     "application-identifier": "org.unixnu.sideloadd",
     "platform-application": True,
     "com.apple.private.security.no-container": True,
+    "com.apple.private.memorystatus": True,
     "com.apple.private.mobileinstall.allowedSPI": [
         "Install", "InstallForLaunchServices",
         "Uninstall", "UninstallForLaunchServices",
@@ -110,14 +114,114 @@ sideload_job = {
     "Label": "org.unixnu.sideloadd",
     "ProgramArguments": ["/usr/libexec/unixnu-sideloadd", "--port", "8787"],
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5, "UserName": "root",
-    "ProcessType": "Background",
+    "ProcessType": "Interactive", "EnableTransactions": False, "EnablePressuredExit": False,
 }
 (out / "daemons/org.unixnu.sideloadd.plist").write_bytes(plistlib.dumps(sideload_job))
+
+def make_sideload_icon_png(size: int) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+    rows = bytearray()
+    half = size / 2.0
+    radius = size * 0.22
+    inner = half - radius
+    for y in range(size):
+        rows.append(0)
+        dy = abs(y + 0.5 - half)
+        for x in range(size):
+            dx = abs(x + 0.5 - half)
+            qx, qy = max(dx - inner, 0.0), max(dy - inner, 0.0)
+            in_badge = (qx * qx + qy * qy) <= radius * radius
+            nx, ny = (x + 0.5) / size, (y + 0.5) / size
+            arrow = (
+                (0.44 <= nx <= 0.56 and 0.23 <= ny <= 0.57)
+                or (0.50 <= ny <= 0.67 and abs(nx - 0.50) <= max(0.0, (0.67 - ny) * 1.15))
+                or (0.27 <= nx <= 0.73 and 0.72 <= ny <= 0.79)
+            )
+            if not in_badge:
+                rows.extend((0, 0, 0, 0))
+            elif arrow:
+                rows.extend((242, 248, 255, 255))
+            else:
+                rows.extend((16, int(42 + ny * 38), int(84 + ny * 72), 255))
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+app_stage = out / "sideload-app"
+shutil.rmtree(app_stage, ignore_errors=True)
+app_bundle = app_stage / "Payload/UniXNUSideload.app"
+app_bundle.mkdir(parents=True, exist_ok=True)
+app_bin = app_bundle / "UniXNUSideload"
+subprocess.run([
+    "xcrun", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk,
+    "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
+    "-framework", "Foundation", "-framework", "UIKit", "-framework", "WebKit",
+    str(sideload_src / "SideloadApp.m"), "-o", str(app_bin),
+], check=True)
+app_bin.chmod(0o755)
+(app_bundle / "PkgInfo").write_bytes(b"APPL????")
+(app_bundle / "AppIcon60x60@2x.png").write_bytes(make_sideload_icon_png(120))
+(app_bundle / "AppIcon60x60@3x.png").write_bytes(make_sideload_icon_png(180))
+(app_bundle / "Info.plist").write_bytes(plistlib.dumps({
+    "CFBundleDevelopmentRegion": "zh_CN",
+    "CFBundleDisplayName": "UniXNU 侧载",
+    "CFBundleExecutable": "UniXNUSideload",
+    "CFBundleIdentifier": "org.unixnu.sideload",
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundleName": "UniXNU 侧载",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": "1.0",
+    "CFBundleVersion": "1",
+    "LSRequiresIPhoneOS": True,
+    "MinimumOSVersion": "27.0",
+    "UIDeviceFamily": [1, 2],
+    "UILaunchScreen": {},
+    "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+    "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
+    "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True, "NSAllowsLocalNetworking": True},
+    "UIApplicationSceneManifest": {
+        "UIApplicationSupportsMultipleScenes": False,
+        "UISceneConfigurations": {
+            "UIWindowSceneSessionRoleApplication": [{
+                "UISceneConfigurationName": "Default Configuration",
+                "UISceneDelegateClassName": "UniXNUSideloadSceneDelegate",
+            }],
+        },
+    },
+}, fmt=plistlib.FMT_BINARY))
+subprocess.run([
+    "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+    "--digest-algorithm", "sha256", "--identifier", "org.unixnu.sideload", app_bundle,
+], check=True)
+subprocess.run(["codesign", "--verify", "--strict", "--deep", app_bundle], check=True)
+ipa_path = out / "etc/wifi/UniXNUSideload.ipa"
+ipa_path.parent.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for d in (app_stage / "Payload", app_bundle):
+        zi = zipfile.ZipInfo(d.relative_to(app_stage).as_posix() + "/", date_time=(2026, 1, 1, 0, 0, 0))
+        zi.create_system = 3
+        zi.external_attr = (0o40755 << 16) | 0x10
+        zf.writestr(zi, b"")
+    for item in sorted(app_bundle.rglob("*")):
+        rel = item.relative_to(app_stage).as_posix()
+        if item.is_dir():
+            zi = zipfile.ZipInfo(rel + "/", date_time=(2026, 1, 1, 0, 0, 0))
+            zi.create_system = 3
+            zi.external_attr = (0o40755 << 16) | 0x10
+            zf.writestr(zi, b"")
+        elif item.is_file():
+            zi = zipfile.ZipInfo(rel, date_time=(2026, 1, 1, 0, 0, 0))
+            zi.create_system = 3
+            zi.external_attr = (0o100755 if item == app_bin else 0o100644) << 16
+            zf.writestr(zi, item.read_bytes())
+shutil.rmtree(app_stage, ignore_errors=True)
+self_app_ipa_sha256 = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
 
 files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({"built": True, "target": args.target,
     "cdhash": match[1], "hardware_verified": False, "firmware_prefix": firmware_prefix,
-    "sideload": {"cdhash": sideload_match[1], "label": sideload_job["Label"], "port": 8787},
+    "sideload": {"cdhash": sideload_match[1], "label": sideload_job["Label"], "port": 8787, "self_app_ipa_sha256": self_app_ipa_sha256},
     "files": {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
     "supplicant": json.loads((component / "out/wpa-ios/report.json").read_text())}, indent=2) + "\n")
 print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}; sideload CDHash {sideload_match[1]}")

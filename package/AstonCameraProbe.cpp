@@ -20,6 +20,7 @@ constexpr uint64_t kTlmm = 0x0f100000, kCamCc = 0x0ade0000, kGccCameraPage = 0x0
 constexpr uint64_t kCommandDb = 0x81c60000, kRsc = 0x17a20000;
 constexpr uint32_t kCommandDbSize = 0x20000, kTcsBase = 0xd00, kTcs = 2;
 constexpr uint32_t kGccAhb = 0x004, kGccXo = 0x028, kTitanGdsc = 0x14058;
+constexpr uint32_t kCamGdscClk = 0x1419c, kCamSleepClk = 0x142cc;
 constexpr uint32_t kMclk2Rcg = 0x15260, kMclk2Branch = 0x1538c;
 constexpr uint32_t kClockOff = 1u << 31, kPowerOn = 1u << 31, kGpioOutput = 1u << 9;
 constexpr uint32_t kGdscUp = 1u << 16, kGdscDown = 1u << 15;
@@ -159,7 +160,9 @@ struct SensorPower {
     Pin reset, mclk, vaf;
     QcomRscLayout layout{};
     uint32_t oldGccAhb = 0, oldGccXo = 0, oldGdsc = 0, oldRcg = 0, oldMclk = 0;
+    uint32_t oldCamGdscClk = 0, oldCamSleepClk = 0;
     bool changedGccAhb = false, changedGccXo = false, changedGdsc = false, changedRcg = false, changedMclk = false;
+    bool changedCamGdscClk = false, changedCamSleepClk = false;
 
     bool resolveRails() {
         Mmio db;
@@ -230,6 +233,17 @@ struct SensorPower {
         aston_camera_probe_stats[8] = static_cast<int32_t>(gcc.read(kGccXo));
         if (!xoActive) return -72;
         if (!ahbActive) return -73;
+        oldCamGdscClk = cam.read(kCamGdscClk);
+        oldCamSleepClk = cam.read(kCamSleepClk);
+        if (!(oldCamGdscClk & 1)) {
+            changedCamGdscClk = true;
+            cam.write(kCamGdscClk, oldCamGdscClk | 1);
+        }
+        if (!(oldCamSleepClk & 1)) {
+            changedCamSleepClk = true;
+            cam.write(kCamSleepClk, oldCamSleepClk | 1);
+        }
+        if (!cam.wait(kCamGdscClk, kClockOff, 0) || !cam.wait(kCamSleepClk, kClockOff, 0)) return -79;
         IODelay(10);
         oldGdsc = cam.read(kTitanGdsc);
         const uint32_t gdscConfig = cam.read(kTitanGdsc + 4);
@@ -283,6 +297,14 @@ struct SensorPower {
             clean = (cam.wait(kTitanGdsc + 4, kGdscDown, kGdscDown)
                 || !(cam.read(kTitanGdsc) & kPowerOn)) && clean;
         }
+        if (changedCamSleepClk) {
+            cam.write(kCamSleepClk, oldCamSleepClk);
+            clean = cam.wait(kCamSleepClk, kClockOff, kClockOff) && clean;
+        }
+        if (changedCamGdscClk) {
+            cam.write(kCamGdscClk, oldCamGdscClk);
+            clean = cam.wait(kCamGdscClk, kClockOff, kClockOff) && clean;
+        }
         if (changedGccXo) clean = sm8550_gcc_update32(gcc.base + kGccXo / 4, 1, oldGccXo & 1) && clean;
         if (changedGccAhb) clean = sm8550_gcc_update32(gcc.base + kGccAhb / 4, 1, oldGccAhb & 1) && clean;
         clean = vote(custom2, false) && clean;
@@ -314,7 +336,7 @@ int identify(SensorPower &power, SensorBus &bus) {
     if (const int clockResult = power.enableMclk()) return clockResult;
     IOSleep(1);
     power.reset.output(true);
-    IOSleep(1);
+    IOSleep(10);
     aston_camera_probe_stats[0] = 4;
     for (unsigned attempt = 1; attempt <= 3; ++attempt) {
         uint16_t chip = 0;
@@ -362,8 +384,12 @@ void run(void *, wait_result_t) {
     aston_camera_probe_stats[4] = power.stop() ? 1 : -1;
     aston_camera_probe_stats[0] = result;
     publishResult();
-    IOLog("[aston-camera] stage=%d id=0x%x attempts=%d cleanup=%d\n", result,
-          static_cast<unsigned>(aston_camera_probe_stats[1]), aston_camera_probe_stats[2], aston_camera_probe_stats[4]);
+    IOLog("[aston-camera] stage=%d id=0x%x attempts=%d titan=0x%x/0x%x ahb=0x%x>0x%x xo=0x%x>0x%x mclk=0x%x cleanup=%d\n",
+          result, static_cast<unsigned>(aston_camera_probe_stats[1]), aston_camera_probe_stats[2],
+          static_cast<unsigned>(aston_camera_probe_stats[3]), static_cast<unsigned>(aston_camera_probe_stats[9]),
+          static_cast<unsigned>(aston_camera_probe_stats[5]), static_cast<unsigned>(aston_camera_probe_stats[7]),
+          static_cast<unsigned>(aston_camera_probe_stats[6]), static_cast<unsigned>(aston_camera_probe_stats[8]),
+          static_cast<unsigned>(aston_camera_probe_stats[10]), aston_camera_probe_stats[4]);
 }
 }
 

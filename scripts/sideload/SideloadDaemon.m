@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -24,6 +25,7 @@ extern char **environ;
 - (NSArray *)allApplications;
 - (NSArray *)placeholderApplications;
 - (BOOL)uninstallApplication:(NSString *)bundleID withOptions:(NSDictionary *)options;
+- (BOOL)registerApplication:(NSURL *)url;
 - (BOOL)isPlaceholder;
 - (NSString *)applicationIdentifier;
 - (NSString *)localizedName;
@@ -37,6 +39,31 @@ static dispatch_queue_t gNetQueue;
 static uint16_t gListenPort = 8787;
 static NSString *const kTempDir = @"/private/var/tmp/unixnu-sideload";
 static NSString *const kAppInstPath = @"/usr/libexec/unixnu-appinst";
+static NSString *const kSelfAppIpaPath = @"/private/var/ngpu/etc/wifi/UniXNUSideload.ipa";
+static NSString *const kSelfAppBundleID = @"org.unixnu.sideload";
+static int gJetsamRc = -999;
+static BOOL gSelfAppInstalled = NO;
+static NSString *gSelfAppLog = @"not checked";
+
+typedef int (*sl_memorystatus_control_fn)(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+
+struct sl_memlimit_props {
+    int32_t memlimit_active;
+    uint32_t memlimit_active_attr;
+    int32_t memlimit_inactive;
+    uint32_t memlimit_inactive_attr;
+};
+
+static int sl_raise_jetsam_limit(pid_t pid, int32_t limit_mb) {
+    sl_memorystatus_control_fn fn = (sl_memorystatus_control_fn)dlsym(RTLD_DEFAULT, "memorystatus_control");
+    if (!fn) return -1;
+    struct sl_memlimit_props props = {limit_mb, 0u, limit_mb, 0u};
+    int rc = fn(7u /* MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES */, (int32_t)pid, 0u, &props, sizeof(props));
+    if (rc != 0) {
+        rc = fn(5u /* MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK */, (int32_t)pid, (uint32_t)limit_mb, NULL, 0);
+    }
+    return rc;
+}
 
 static void sl_ensure_core_frameworks(void) {
     static dispatch_once_t once;
@@ -124,10 +151,24 @@ static NSDictionary<NSString *, NSDictionary *> *sl_scan_applications_dir(void) 
         if (![disp isKindOfClass:[NSString class]] || disp.length == 0) {
             disp = [name stringByDeletingPathExtension];
         }
+        BOOL isHidden = NO;
+        id sbTags = info[@"SBAppTags"];
+        if ([sbTags isKindOfClass:[NSArray class]] && [(NSArray *)sbTags containsObject:@"hidden"]) {
+            isHidden = YES;
+        }
+        id uiElem = info[@"LSUIElement"];
+        if ([uiElem respondsToSelector:@selector(boolValue)] && [uiElem boolValue]) {
+            isHidden = YES;
+        }
+        id bgOnly = info[@"LSBackgroundOnly"];
+        if ([bgOnly respondsToSelector:@selector(boolValue)] && [bgOnly boolValue]) {
+            isHidden = YES;
+        }
         result[bid] = @{
             @"bundle_id": bid,
             @"name": disp,
             @"path": appPath,
+            @"hidden": @(isHidden),
         };
     }
     return result;
@@ -225,6 +266,41 @@ static BOOL sl_uninstall_bundle(id ws, NSString *bundleID) {
     return ((BOOL (*)(id, SEL, NSString *, NSDictionary *))imp)(ws, sel, bundleID, @{});
 }
 
+typedef int32_t (*sl_ls_register_url_fn)(CFURLRef inURL, Boolean inUpdate);
+
+static BOOL sl_register_app_at_path(id ws, NSString *appPath, NSString **detailOut) {
+    if (appPath.length == 0) {
+        if (detailOut) *detailOut = @"empty path";
+        return NO;
+    }
+    NSURL *url = [NSURL fileURLWithPath:appPath];
+    if (ws) {
+        SEL sel = @selector(registerApplication:);
+        Method m = class_getInstanceMethod([ws class], sel);
+        if (m && method_getNumberOfArguments(m) == 3) {
+            char ret[16] = "", t2[16] = "";
+            method_getReturnType(m, ret, sizeof(ret));
+            method_getArgumentType(m, 2, t2, sizeof(t2));
+            if (ret[0] == 'B' && t2[0] == '@') {
+                IMP imp = method_getImplementation(m);
+                BOOL ok = ((BOOL (*)(id, SEL, NSURL *))imp)(ws, sel, url);
+                if (ok) {
+                    if (detailOut) *detailOut = @"workspace registerApplication:";
+                    return YES;
+                }
+            }
+        }
+    }
+    sl_ls_register_url_fn regFn = (sl_ls_register_url_fn)dlsym(RTLD_DEFAULT, "LSRegisterURL");
+    if (regFn) {
+        int32_t st = regFn((__bridge CFURLRef)url, true);
+        if (detailOut) *detailOut = [NSString stringWithFormat:@"LSRegisterURL=%d", (int)st];
+        return st == 0;
+    }
+    if (detailOut) *detailOut = @"no registration API";
+    return NO;
+}
+
 static NSDictionary *sl_repair_system_placeholders_locked(void) {
     id ws = sl_workspace();
     NSDictionary<NSString *, NSDictionary *> *builtin = sl_scan_applications_dir();
@@ -238,23 +314,51 @@ static NSDictionary *sl_repair_system_placeholders_locked(void) {
 
     NSMutableArray<NSDictionary *> *details = [NSMutableArray array];
     NSUInteger repaired = 0;
+    NSUInteger registered = 0;
 
     for (NSString *bid in targets) {
         NSString *coordMsg = @"";
         BOOL coordOk = sl_cancel_coordinator(bid, &coordMsg);
         BOOL uninstOk = sl_uninstall_bundle(ws, bid);
-        if (coordOk || uninstOk) repaired++;
-        NSLog(@"[UniXNU Sideload] system placeholder repair %@: coord=%d (%@) uninstall=%d",
-              bid, (int)coordOk, coordMsg, (int)uninstOk);
+        NSString *regMsg = @"";
+        BOOL regOk = sl_register_app_at_path(ws, builtin[bid][@"path"], &regMsg);
+        if (coordOk || uninstOk || regOk) repaired++;
+        if (regOk) registered++;
+        NSLog(@"[UniXNU Sideload] system placeholder repair %@: coord=%d (%@) uninstall=%d reg=%d (%@)",
+              bid, (int)coordOk, coordMsg, (int)uninstOk, (int)regOk, regMsg);
         [details addObject:@{
             @"bundle_id": bid,
             @"coordinator_canceled": @(coordOk),
             @"coordinator_detail": coordMsg ?: @"",
             @"placeholder_uninstalled": @(uninstOk),
+            @"reregistered": @(regOk),
+            @"register_detail": regMsg ?: @"",
         }];
     }
 
+    NSDictionary<NSString *, id> *afterProxies = sl_all_proxies_by_id(ws);
     NSSet<NSString *> *afterPh = sl_placeholder_bundle_ids(ws);
+    NSArray<NSString *> *allKeys = [[builtin allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *bid in allKeys) {
+        NSDictionary *info = builtin[bid];
+        if ([info[@"hidden"] boolValue]) continue;
+        if (!afterProxies[bid] && ![afterPh containsObject:bid]) {
+            NSString *regMsg = @"";
+            BOOL regOk = sl_register_app_at_path(ws, info[@"path"], &regMsg);
+            if (regOk) registered++;
+            NSLog(@"[UniXNU Sideload] system app register %@: reg=%d (%@)", bid, (int)regOk, regMsg);
+            [details addObject:@{
+                @"bundle_id": bid,
+                @"coordinator_canceled": @NO,
+                @"coordinator_detail": @"missing",
+                @"placeholder_uninstalled": @NO,
+                @"reregistered": @(regOk),
+                @"register_detail": regMsg ?: @"",
+            }];
+        }
+    }
+
+    afterPh = sl_placeholder_bundle_ids(ws);
     NSMutableArray<NSString *> *remaining = [NSMutableArray array];
     for (NSString *bid in afterPh) {
         if (builtin[bid]) [remaining addObject:bid];
@@ -265,6 +369,7 @@ static NSDictionary *sl_repair_system_placeholders_locked(void) {
         @"ok": @(YES),
         @"found": @(targets.count),
         @"repaired": @(repaired),
+        @"registered": @(registered),
         @"remaining_placeholders": remaining,
         @"details": details,
     };
@@ -293,6 +398,7 @@ static NSArray<NSDictionary *> *sl_list_system_apps_locked(void) {
             @"name": info[@"name"] ?: bid,
             @"path": info[@"path"] ?: @"",
             @"status": status,
+            @"hidden": info[@"hidden"] ?: @NO,
         }];
     }
     return list;
@@ -382,6 +488,7 @@ static NSDictionary *sl_run_appinst_locked(NSString *ipaPath, NSString *bundleID
             @"output": [NSString stringWithFormat:@"posix_spawn failed: %s", strerror(sp)],
         };
     }
+    (void)sl_raise_jetsam_limit(pid, 256);
 
     NSMutableData *outData = [NSMutableData data];
     uint8_t buf[4096];
@@ -440,6 +547,90 @@ static NSDictionary *sl_run_appinst_locked(NSString *ipaPath, NSString *bundleID
         @"exit_code": @(code),
         @"output": outStr,
     };
+}
+
+static NSDictionary *sl_ensure_self_app_locked(void) {
+    if (![NSFileManager.defaultManager isReadableFileAtPath:kSelfAppIpaPath]) {
+        gSelfAppLog = @"ipa missing";
+        return @{@"ok": @NO, @"status": @"ipa_missing", @"path": kSelfAppIpaPath};
+    }
+    id ws = sl_workspace();
+    NSDictionary<NSString *, id> *proxies = sl_all_proxies_by_id(ws);
+    NSSet<NSString *> *phs = sl_placeholder_bundle_ids(ws);
+    if (proxies[kSelfAppBundleID] && ![phs containsObject:kSelfAppBundleID]) {
+        gSelfAppInstalled = YES;
+        gSelfAppLog = @"installed";
+        return @{@"ok": @YES, @"status": @"already_installed", @"bundle_id": kSelfAppBundleID};
+    }
+    if ([phs containsObject:kSelfAppBundleID]) {
+        (void)sl_cancel_coordinator(kSelfAppBundleID, nil);
+        (void)sl_uninstall_bundle(ws, kSelfAppBundleID);
+    }
+    NSDictionary *inst = sl_run_appinst_locked(kSelfAppIpaPath, kSelfAppBundleID);
+    BOOL ok = [inst[@"ok"] boolValue];
+    gSelfAppInstalled = ok;
+    NSString *out = [inst[@"output"] isKindOfClass:[NSString class]] ? inst[@"output"] : @"";
+    gSelfAppLog = ok ? @"installed" : [NSString stringWithFormat:@"code=%@ %@", inst[@"exit_code"], out];
+    NSLog(@"[UniXNU Sideload] self-app (%@) install ok=%d: %@", kSelfAppBundleID, (int)ok, gSelfAppLog);
+    return @{
+        @"ok": @(ok),
+        @"status": ok ? @"installed" : @"failed",
+        @"bundle_id": kSelfAppBundleID,
+        @"exit_code": inst[@"exit_code"] ?: @(-1),
+        @"output": out,
+    };
+}
+
+typedef CFMutableDictionaryRef (*sl_io_matching_fn)(const char *name);
+typedef uint32_t (*sl_io_get_matching_fn)(uint32_t mainPort, CFDictionaryRef matching);
+typedef int32_t (*sl_io_create_props_fn)(uint32_t entry, CFMutableDictionaryRef *properties, CFAllocatorRef allocator, uint32_t options);
+typedef int32_t (*sl_io_release_fn)(uint32_t object);
+
+static NSDictionary *sl_read_camera_probe(void) {
+    static sl_io_matching_fn sNameMatching = NULL;
+    static sl_io_get_matching_fn sGetMatching = NULL;
+    static sl_io_create_props_fn sCreateProps = NULL;
+    static sl_io_release_fn sRelease = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+        if (h) {
+            sNameMatching = (sl_io_matching_fn)dlsym(h, "IOServiceNameMatching");
+            sGetMatching = (sl_io_get_matching_fn)dlsym(h, "IOServiceGetMatchingService");
+            sCreateProps = (sl_io_create_props_fn)dlsym(h, "IORegistryEntryCreateCFProperties");
+            sRelease = (sl_io_release_fn)dlsym(h, "IOObjectRelease");
+        }
+    });
+    if (!sNameMatching || !sGetMatching || !sCreateProps || !sRelease) {
+        return @{@"present": @NO, @"error": @"iokit_unavailable"};
+    }
+    CFMutableDictionaryRef match = sNameMatching("AstonCameraProbe");
+    if (!match) return @{@"present": @NO};
+    uint32_t svc = sGetMatching(0u, match);
+    if (!svc) return @{@"present": @NO};
+    CFMutableDictionaryRef propsRef = NULL;
+    int32_t kr = sCreateProps(svc, &propsRef, kCFAllocatorDefault, 0u);
+    sRelease(svc);
+    if (kr != 0 || !propsRef) {
+        if (propsRef) CFRelease(propsRef);
+        return @{@"present": @YES, @"error": @(kr)};
+    }
+    NSDictionary *rawProps = (__bridge_transfer NSDictionary *)propsRef;
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithObject:@YES forKey:@"present"];
+    NSArray<NSString *> *keys = @[
+        @"ProbeStage", @"ChipID", @"Attempts",
+        @"TitanGDSCR", @"TitanCfgGDSCR",
+        @"CameraAhbBefore", @"CameraAhbAfter",
+        @"CameraXoBefore", @"CameraXoAfter",
+        @"Mclk2Branch", @"CleanupComplete",
+    ];
+    for (NSString *k in keys) {
+        id v = rawProps[k];
+        if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
+            out[k] = v;
+        }
+    }
+    return out;
 }
 
 static void sl_handle_client(int fd) {
@@ -502,6 +693,10 @@ static void sl_handle_client(int fd) {
                 @"builtin_apps": @(builtin.count),
                 @"stuck_placeholders": @(stuck),
                 @"user_apps": @(userApps.count),
+                @"jetsam_rc": @(gJetsamRc),
+                @"self_app_installed": @(gSelfAppInstalled),
+                @"self_app_log": gSelfAppLog ?: @"",
+                @"camera_probe": sl_read_camera_probe(),
             };
         });
         sl_send_json_obj(fd, 200, "OK", payload);
@@ -535,6 +730,17 @@ static void sl_handle_client(int fd) {
             res = sl_repair_system_placeholders_locked();
         });
         sl_send_json_obj(fd, 200, "OK", res);
+        close(fd);
+        return;
+    }
+
+    if (strcmp(hdr.method, "POST") == 0 && strcmp(hdr.path, "/api/self-app/install") == 0) {
+        __block NSDictionary *res = nil;
+        dispatch_sync(gOpQueue, ^{
+            res = sl_ensure_self_app_locked();
+        });
+        sl_send_json_obj(fd, [res[@"ok"] boolValue] ? 200 : 500,
+                         [res[@"ok"] boolValue] ? "OK" : "Internal Server Error", res);
         close(fd);
         return;
     }
@@ -584,9 +790,9 @@ static void sl_handle_client(int fd) {
         }
 
         [NSFileManager.defaultManager createDirectoryAtPath:kTempDir
-                              withIntermediateDirectories:YES
-                                               attributes:@{NSFilePosixPermissions: @0755}
-                                                    error:nil];
+                               withIntermediateDirectories:YES
+                                                attributes:@{NSFilePosixPermissions: @0755}
+                                                     error:nil];
         NSString *tmpPath = [kTempDir stringByAppendingPathComponent:
             [NSString stringWithFormat:@"%@.ipa", NSUUID.UUID.UUIDString]];
         const uint8_t *initial = (const uint8_t *)(hdrBuf + bodyOff);
@@ -621,6 +827,8 @@ static void sl_handle_client(int fd) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
+        gJetsamRc = sl_raise_jetsam_limit(getpid(), 256);
+        NSLog(@"[UniXNU Sideload] pid=%d jetsam_raise_rc=%d", (int)getpid(), gJetsamRc);
         BOOL bootRepair = YES;
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -635,9 +843,9 @@ int main(int argc, const char **argv) {
         gNetQueue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
         [NSFileManager.defaultManager createDirectoryAtPath:kTempDir
-                              withIntermediateDirectories:YES
-                                               attributes:@{NSFilePosixPermissions: @0755}
-                                                    error:nil];
+                               withIntermediateDirectories:YES
+                                                attributes:@{NSFilePosixPermissions: @0755}
+                                                     error:nil];
 
         int sfd = socket(AF_INET, SOCK_STREAM, 0);
         if (sfd < 0) {
@@ -666,12 +874,13 @@ int main(int argc, const char **argv) {
         NSLog(@"[UniXNU Sideload] listening on 0.0.0.0:%u", gListenPort);
 
         if (bootRepair) {
-            for (int delaySec = 20; delaySec <= 45; delaySec += 25) {
+            for (int delaySec = 15; delaySec <= 45; delaySec += 30) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delaySec * NSEC_PER_SEC), gOpQueue, ^{
                     @autoreleasepool {
                         NSDictionary *rep = sl_repair_system_placeholders_locked();
-                        NSLog(@"[UniXNU Sideload] boot placeholder check (+%ds): found=%@ repaired=%@",
-                              delaySec, rep[@"found"], rep[@"repaired"]);
+                        NSDictionary *selfRes = sl_ensure_self_app_locked();
+                        NSLog(@"[UniXNU Sideload] boot check (+%ds): placeholders found=%@ repaired=%@ reg=%@ self=%@",
+                              delaySec, rep[@"found"], rep[@"repaired"], rep[@"registered"], selfRes[@"status"]);
                     }
                 });
             }

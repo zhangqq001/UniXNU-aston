@@ -14,10 +14,10 @@ paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", 
 inputs = ["UniXNU 5dc00d201496a1e7a72d1f5db23f041eb94ace1c, SM8550 97665e28578483082b674e8375a8fa65f4cf49cf, XNU ac9718fb1af618d5ce8678d0dc6e8a58f252216f."]
 configuration = ["board.name=aston, kit=sheng, os_profile=ios-27.0.1-24A446, kernel.defconfig=aston_ios27_defconfig (branch ios27).", "The first archive stages the pinned RamBlock publication patch before either source-storage or RamBlock compilation."]
 procedure = ["Run the package workflow with the original installation seed, then inspect effective source pins and patch order."]
-findings = ["ArmCpu 93a5030 defaults armcpu-edge to zero, skipping ml_cpu_init_completed. Aston now selects armcpu-edge=1 after fixing the board Edge matrix.", "The RamBlock fix is applied to an isolated build-tree copy; revision and normalized source SHA-256 are checked and source.json records the patched input. Shared checkouts and source pins are unchanged."]
+findings = ["ArmCpu 93a5030 defaults armcpu-edge to zero, skipping ml_cpu_init_completed. Aston now selects armcpu-edge=1 after fixing the board Edge matrix.", "The RamBlock fix is applied to an isolated build-tree copy; revision and normalized source SHA-256 are checked and source.json records the patched input. Shared checkouts and source pins are unchanged.", "Device test 20261206-205914 showed BootLog filtered out [aston], [aston-camera], and backlight rows unless log-display=1/log-sys=1 were passed, and aston-camera=1 was absent from default kernel_args. Default kernel_args now enable aston-camera=1, BootLog emits [aston-bl] alongside [aston] and always keeps [aston], [aston-bl], and [aston-camera], and unixnu-sideloadd runs Interactive with raised Jetsam limit and installs the UniXNUSideload WebKit launcher app."]
 completion = ["All source pins resolve; every selected component has a record; status shows the intended overrides and patch order."]
 limits = ["No local.toml or unixnu.lock was present during this change. Full macOS kernel compilation and device results remain pending."]
-next_action = ["Build the branch on the pinned macOS runner using the existing Data seed."]
+next_action = ["Build the branch on the pinned macOS runner using the existing Data seed and verify desktop sideload app, non-Jetsam-killed unixnu-sideloadd, [aston-bl], and [aston-camera] output."]
 
 [[area.evidence]]
 kind = "source"
@@ -29,6 +29,11 @@ result = "Implementation and configuration described in this section"
 kind = "source"
 reference = "scripts/check-boot-watchdog-policy.py"
 result = "The sheng-lite=2 profile disables com.apple.iconservices.iconservicesagent in addition to the sheng-lite=1 jobs."
+
+[[area.evidence]]
+kind = "device"
+reference = "20261206-205914.zip"
+result = "Boot log showed SHLOG001 healthy (132 rounds, 0 errors), Weather (pid 298) launching, and unixnu-sideloadd hitting 6 MiB InactiveHard Jetsam limits every 22 s with aston-probe empty until aston-camera=1 and BootLog tag retention are enabled."
 
 [[area.evidence]]
 kind = "device"
@@ -522,12 +527,13 @@ findings = [
     "The XNU diagnostic selects the 19.2 MHz MCLK2 source and repeats the chip ID read on the CCI0 pins in GPIO open-drain mode. It powers the sensor down and restores the pin and clock settings after the check.",
     "The first XNU boot returned camera probe stage -7 with cleanup complete and zero bus attempts. The clock check now reports the GCC branch snapshots, Titan CFG_GDSCR status and MCLK2 state separately.",
     "The second XNU boot returned stage -73. GCC camera AHB read 0x80000003 and XO read 0x00000001, with zero bus attempts and complete cleanup. The Kalama clock driver identifies bit 1 of the AHB register as hardware gating. The probe accepts an enabled hardware-gated AHB clock and polls CLK_OFF for software-gated operation.",
+    "Device test 20261206-205914 recorded zeroed aston-probe output because default kernel_args omitted aston-camera=1 and BootLog dropped [aston-camera] without log-display=1. Default kernel_args now enable aston-camera=1, BootLog always retains [aston-camera], and AstonCameraProbe now enables CAM_CC_GDSC_CLK (0x1419c) and CAM_CC_SLEEP_CLK (0x142cc) before transitioning Titan GDSC and expands post-reset settling to 10 ms.",
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
     "The Aston XNU target has no CAMSS capture driver or iOS camera provider.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["Probe results and frame production are verified under Android. The first XNU boot reached the camera clock stage. Sensor identification, native CCI transfer and raw capture remain pending."]
-next_action = ["Check the branch and power-domain snapshots from the next aston-camera=1 boot. Then bring up the CSIPHY2 raw capture path from the live module's preview sequence."]
+limits = ["Probe results and frame production are verified under Android. The XNU boot has not yet returned an IMX890 chip ID read or CAMSS raw capture."]
+next_action = ["Boot with default aston-camera=1 and inspect [aston-camera] in BootLog and unixnu-sideloadd /api/status to confirm Titan GDSC, MCLK2, and IMX890 0x0890 read before implementing CAMSS CSIPHY2 raw capture."]
 
 [[area.evidence]]
 kind = "source"
