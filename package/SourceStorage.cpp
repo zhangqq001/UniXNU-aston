@@ -26,7 +26,7 @@ extern "C" const char *volatile native_ufs_root_failure;
 extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
 // NativeRamBlock calls ml_static_mfree_prepare behind a weak_import when boot-payload-release=1 (macOS);
 // iOS 27 does not carry payload-addon-release.patch, so supply a refusing weak fallback for arm64e linking.
-extern "C" __attribute__((weak)) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
+extern "C" __attribute__((visibility("hidden"))) bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) { return false; }
 // Starts the sheng-log writer (BootLog.c); the board page calls it when that page is built in.
 extern "C" void boot_log_tick(unsigned now);
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;

@@ -1,0 +1,23 @@
+diff --git a/kc_image.py b/kc_image.py
+index 1407d8e..abd9c35 100644
+--- a/kc_image.py
++++ b/kc_image.py
+@@ -134,9 +134,16 @@ class Image:
+         if not found:
+             return {}
+         dataoff, _ = struct.unpack_from('<II', self.data, found[0] + 8)
+-        _, starts_offset, _, _, imports, _, _ = struct.unpack_from('<7I', self.data, dataoff)
++        _, starts_offset, imports_offset, symbols_offset, imports, imports_format, _ = struct.unpack_from('<7I', self.data, dataoff)
+         if imports:
+-            raise ValueError('Chained fixup imports are not supported')
++            names = []
++            if imports_format == 1:
++                for i in range(min(imports, 16)):
++                    w, = struct.unpack_from('<I', self.data, dataoff + imports_offset + 4 * i)
++                    noff = dataoff + symbols_offset + (w >> 9)
++                    end = self.data.find(b'\0', noff)
++                    names.append(self.data[noff:end].decode('utf-8', 'replace') if end >= noff else f'@{noff:#x}')
++            raise ValueError(f'Chained fixup imports are not supported (count={imports}, fmt={imports_format}, sample={names})')
+         table = dataoff + starts_offset
+         count, = struct.unpack_from('<I', self.data, table)
+         result = {}
