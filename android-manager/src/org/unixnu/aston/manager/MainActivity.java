@@ -53,7 +53,7 @@ public final class MainActivity extends Activity {
     private File selectedLocalImage;
     private String lastAiSummary = "";
     private File lastZipFile;
-    private boolean busy = false;
+    private volatile boolean busy = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -160,8 +160,7 @@ public final class MainActivity extends Activity {
                         "for p in /data/unixnu-images/payload-merged-camera-sideload.img /sdcard/Download/UniXNU/payload-merged-camera-sideload.img; do "
                                 + "[ -f \"$p\" ] && echo \"$p\" && break; done");
                 if (!found.isEmpty()) {
-                    runOnUiThread(() -> selectedImageView.setText("默认已发现镜像（点击「预检」或「刷写」前会自动载入）: " + found));
-                    stageRootPathForUse(found);
+                    runOnUiThread(() -> stageRootPathForUse(found));
                 }
             } catch (IOException ignored) {
             }
@@ -394,10 +393,12 @@ public final class MainActivity extends Activity {
 
     private void setBusy(boolean b) {
         busy = b;
-        for (Button btn : actionButtons) {
-            btn.setEnabled(!b);
-            btn.setAlpha(b ? 0.55f : 1.0f);
-        }
+        runOnUiThread(() -> {
+            for (Button btn : actionButtons) {
+                btn.setEnabled(!b);
+                btn.setAlpha(b ? 0.55f : 1.0f);
+            }
+        });
     }
 
     private void setOutput(TextView tv, String text) {
