@@ -213,6 +213,11 @@ kind = "source"
 reference = "package/LegacyDisplayProbe.cpp"
 result = "The diagnostic ring timestamps VSync timer arms, sends, idle stops, late ticks, starts and refresh-rate reports."
 
+[[area.evidence]]
+kind = "source"
+reference = "package/LegacyDisplayProbe.cpp"
+result = "On 24A446 the late board hook can queue the camera identification worker when the camera boot argument is enabled."
+
 [[area]]
 id = "input"
 status = "planned"
@@ -416,6 +421,11 @@ reference = "https://github.com/UniXNU/QcomDwc3/blob/e4efe95c903a737e0f5955e5b50
 command = "fastboot boot boot.img"
 revision = "1edc1ca7fc87defa8b2231254667ad4085320706"
 result = "Reference sheng observation, not aston verification: 05ac:12ab at Device Speed 4 with a USB 3 cable; Trust accepted on the panel; a Mac reported Device Paired, then AMDeviceValidatePairing and AMDeviceStartSession succeeded."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/AstonCameraProbe.cpp"
+result = "The sensor worker publishes a named AstonCameraProbe service for USB diagnostics relay to query."
 
 [[area]]
 id = "network"
