@@ -427,6 +427,11 @@ kind = "source"
 reference = "package/AstonCameraProbe.cpp"
 result = "The sensor worker publishes a named AstonCameraProbe service for USB diagnostics relay to query."
 
+[[area.evidence]]
+kind = "source"
+reference = "package/BootLog.c"
+result = "The retained camera row carries the same branch-clock and power-domain states as the USB diagnostic properties."
+
 [[area]]
 id = "network"
 status = "planned"
@@ -515,12 +520,13 @@ findings = [
     "The eight startup settings decode as VIO, VANA, CUSTOM_REG1, VDIG, VAF, CUSTOM_REG2, 19.2 MHz MCLK and RESET. The live FDT maps the four PM8010M rails to ldom3 for VANA, ldom1 for VDIG, ldom5 for CUSTOM_REG1 and ldom7 for CUSTOM_REG2. VIO uses ldob10 and VAF uses the fixed GPIO52 regulator.",
     "Android tracefs recorded the rear probe enabling 1.8 V VIO, 2.8 V VANA, the 1.8 V custom rail, 1.104 V VDIG, VAF and the 2.8 V custom rail in that order. It then enabled the Titan power domain, MCLK2 and CCI0.",
     "The XNU diagnostic selects the 19.2 MHz MCLK2 source and repeats the chip ID read on the CCI0 pins in GPIO open-drain mode. It powers the sensor down and restores the pin and clock settings after the check.",
+    "The first XNU boot returned camera probe stage -7 with cleanup complete and zero bus attempts. The clock check now reports the GCC branch snapshots, Titan CFG_GDSCR status and MCLK2 state separately.",
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
     "The Aston XNU target has no CAMSS capture driver or iOS camera provider.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["Probe results and frame production are verified under Android. The XNU identification probe still needs its first device run. Native CCI transfer and raw capture remain pending."]
-next_action = ["Boot once with aston-camera=1 and check the retained ID and cleanup result. Then bring up the CSIPHY2 raw capture path from the live module's preview sequence."]
+limits = ["Probe results and frame production are verified under Android. The first XNU boot reached the camera clock stage. Sensor identification, native CCI transfer and raw capture remain pending."]
+next_action = ["Check the branch and power-domain snapshots from the next aston-camera=1 boot. Then bring up the CSIPHY2 raw capture path from the live module's preview sequence."]
 
 [[area.evidence]]
 kind = "source"
@@ -697,7 +703,7 @@ result = "Implementation and configuration described in this section"
 [[area.evidence]]
 kind = "source"
 reference = "package/AstonCameraProbe.cpp"
-result = "The opt-in camera probe reports the failed stage or chip ID in IORegistry and records the result to the retained boot log."
+result = "The opt-in camera probe reports the failed stage or chip ID and the clock register readbacks in IORegistry and the retained boot log."
 
 
 [[area.evidence]]

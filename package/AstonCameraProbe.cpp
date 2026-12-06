@@ -13,7 +13,7 @@
 #include "QcomRpmh.h"
 
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
-extern "C" { volatile int32_t aston_camera_probe_stats[5]; }
+extern "C" { volatile int32_t aston_camera_probe_stats[11]; }
 
 namespace {
 constexpr uint64_t kTlmm = 0x0f100000, kCamCc = 0x0ade0000, kGccCameraPage = 0x00126000;
@@ -22,6 +22,7 @@ constexpr uint32_t kCommandDbSize = 0x20000, kTcsBase = 0xd00, kTcs = 2;
 constexpr uint32_t kGccAhb = 0x004, kGccXo = 0x028, kTitanGdsc = 0x14058;
 constexpr uint32_t kMclk2Rcg = 0x15260, kMclk2Branch = 0x1538c;
 constexpr uint32_t kClockOff = 1u << 31, kPowerOn = 1u << 31, kGpioOutput = 1u << 9;
+constexpr uint32_t kGdscUp = 1u << 16, kGdscDown = 1u << 15;
 constexpr uint8_t kImx890 = 0x1a;
 constexpr uint16_t kChipIdRegister = 0x0016, kExpectedChipId = 0x0890;
 
@@ -202,43 +203,62 @@ struct SensorPower {
         return true;
     }
 
-    bool enableBranch(uint32_t offset, uint32_t &saved, bool &changed) {
-        saved = gcc.read(offset);
-        if (!(saved & 1)) {
-            changed = sm8550_gcc_update32 && sm8550_gcc_update32(gcc.base + offset / 4, 0, 1);
-            if (!changed) return false;
-        }
-        return gcc.wait(offset, kClockOff, 0);
+    bool requestBranch(uint32_t offset, uint32_t saved, bool &changed) {
+        if (saved & 1) return true;
+        if (!sm8550_gcc_update32) return false;
+        const bool written = sm8550_gcc_update32(gcc.base + offset / 4, 0, 1);
+        changed = (gcc.read(offset) & 1) != 0;
+        return written && changed;
     }
 
-    bool enableMclk() {
-        if (!gcc.open(kGccCameraPage, 0x1000) || !cam.open(kCamCc, 0x20000)) return false;
-        if (!enableBranch(kGccAhb, oldGccAhb, changedGccAhb) || !enableBranch(kGccXo, oldGccXo, changedGccXo)) return false;
+    int enableMclk() {
+        if (!gcc.open(kGccCameraPage, 0x1000) || !cam.open(kCamCc, 0x20000)) return -71;
+        oldGccAhb = gcc.read(kGccAhb);
+        oldGccXo = gcc.read(kGccXo);
+        aston_camera_probe_stats[5] = static_cast<int32_t>(oldGccAhb);
+        aston_camera_probe_stats[6] = static_cast<int32_t>(oldGccXo);
+        // Request both CAMCC interface clocks before polling either branch.
+        const bool xoRequested = requestBranch(kGccXo, oldGccXo, changedGccXo);
+        const bool ahbRequested = requestBranch(kGccAhb, oldGccAhb, changedGccAhb);
+        const bool xoActive = xoRequested && gcc.wait(kGccXo, kClockOff, 0);
+        const bool ahbActive = ahbRequested && gcc.wait(kGccAhb, kClockOff, 0);
+        aston_camera_probe_stats[7] = static_cast<int32_t>(gcc.read(kGccAhb));
+        aston_camera_probe_stats[8] = static_cast<int32_t>(gcc.read(kGccXo));
+        if (!xoActive) return -72;
+        if (!ahbActive) return -73;
         oldGdsc = cam.read(kTitanGdsc);
+        const uint32_t gdscConfig = cam.read(kTitanGdsc + 4);
         aston_camera_probe_stats[3] = static_cast<int32_t>(oldGdsc);
-        if (oldGdsc == UINT32_MAX) return false;
-        if (!(oldGdsc & kPowerOn)) {
-            if (!(oldGdsc & 1)) return false;
-            changedGdsc = true;
-            cam.write(kTitanGdsc, oldGdsc & ~1u);
-            if (!cam.wait(kTitanGdsc, kPowerOn, kPowerOn)) return false;
+        aston_camera_probe_stats[9] = static_cast<int32_t>(gdscConfig);
+        if (oldGdsc == UINT32_MAX || gdscConfig == UINT32_MAX) return -74;
+        if (!(oldGdsc & kPowerOn) && !(gdscConfig & kGdscUp)) {
+            if (oldGdsc & 1) {
+                changedGdsc = true;
+                cam.write(kTitanGdsc, oldGdsc & ~1u);
+            }
+            const bool on = cam.wait(kTitanGdsc + 4, kGdscUp, kGdscUp)
+                || (cam.read(kTitanGdsc) & kPowerOn);
+            aston_camera_probe_stats[9] = static_cast<int32_t>(cam.read(kTitanGdsc + 4));
+            if (!on) return -75;
         }
         oldMclk = cam.read(kMclk2Branch);
         oldRcg = cam.read(kMclk2Rcg + 4);
         constexpr uint32_t kRcgFields = 0x371f;  // source, M/N mode, divider
         if ((oldRcg & kRcgFields) != 1) {
-            if ((oldMclk & 1) || !cam.wait(kMclk2Rcg, 1, 0)) return false;
+            if ((oldMclk & 1) || !cam.wait(kMclk2Rcg, 1, 0)) return -76;
             changedRcg = true;
             cam.write(kMclk2Rcg + 4, (oldRcg & ~kRcgFields) | 1);  // TCXO at 19.2 MHz
             cam.write(kMclk2Rcg, cam.read(kMclk2Rcg) | 1);
-            if (!cam.wait(kMclk2Rcg, 1, 0)) return false;
+            if (!cam.wait(kMclk2Rcg, 1, 0)) return -77;
         }
         mclk.clockFunction();
         if (!(oldMclk & 1)) {
             changedMclk = true;
             cam.write(kMclk2Branch, oldMclk | 1);
         }
-        return cam.wait(kMclk2Branch, kClockOff, 0);
+        const bool clocked = cam.wait(kMclk2Branch, kClockOff, 0);
+        aston_camera_probe_stats[10] = static_cast<int32_t>(cam.read(kMclk2Branch));
+        return clocked ? 0 : -78;
     }
 
     bool stop() {
@@ -255,7 +275,8 @@ struct SensorPower {
         }
         if (changedGdsc) {
             cam.write(kTitanGdsc, oldGdsc);
-            clean = cam.wait(kTitanGdsc, kPowerOn, 0) && clean;
+            clean = (cam.wait(kTitanGdsc + 4, kGdscDown, kGdscDown)
+                || !(cam.read(kTitanGdsc) & kPowerOn)) && clean;
         }
         if (changedGccXo) clean = sm8550_gcc_update32(gcc.base + kGccXo / 4, 1, oldGccXo & 1) && clean;
         if (changedGccAhb) clean = sm8550_gcc_update32(gcc.base + kGccAhb / 4, 1, oldGccAhb & 1) && clean;
@@ -285,7 +306,7 @@ int identify(SensorPower &power, SensorBus &bus) {
     if (!power.vote(power.custom2, true)) return -6;
     IOSleep(1);
     aston_camera_probe_stats[0] = 3;
-    if (!power.enableMclk()) return -7;
+    if (const int clockResult = power.enableMclk()) return clockResult;
     IOSleep(1);
     power.reset.output(true);
     IOSleep(1);
@@ -313,6 +334,12 @@ void publishResult() {
         report->setProperty("ChipID", static_cast<uint32_t>(aston_camera_probe_stats[1]), 32);
         report->setProperty("Attempts", static_cast<uint32_t>(aston_camera_probe_stats[2]), 32);
         report->setProperty("TitanGDSCR", static_cast<uint32_t>(aston_camera_probe_stats[3]), 32);
+        report->setProperty("CameraAhbBefore", static_cast<uint32_t>(aston_camera_probe_stats[5]), 32);
+        report->setProperty("CameraXoBefore", static_cast<uint32_t>(aston_camera_probe_stats[6]), 32);
+        report->setProperty("CameraAhbAfter", static_cast<uint32_t>(aston_camera_probe_stats[7]), 32);
+        report->setProperty("CameraXoAfter", static_cast<uint32_t>(aston_camera_probe_stats[8]), 32);
+        report->setProperty("TitanCfgGDSCR", static_cast<uint32_t>(aston_camera_probe_stats[9]), 32);
+        report->setProperty("Mclk2Branch", static_cast<uint32_t>(aston_camera_probe_stats[10]), 32);
         report->setProperty("CleanupComplete", aston_camera_probe_stats[4] == 1);
         if (report->attach(root)) report->registerService();
     }
