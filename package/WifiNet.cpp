@@ -670,8 +670,15 @@ int apple80211(bool set, apple80211req &rq) {
         scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
-      // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      // The held results are asked for: schedule kEvScanDone after ioctl return so iOS 27 Apple80211ScanAsync
+      // (which waits for kEvScanDone when SHENG_WIFI_CAP_SCAN_DONE_EVENT is advertised) never stalls wifid's queue.
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
+        gScanning = 1; gScanCursor = 0; gResultsShown = 24;
+        uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
+        thread_call_enter_delayed(gCachedScan, at);
+        return 0;
+      }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
