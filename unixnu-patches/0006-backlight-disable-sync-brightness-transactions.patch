@@ -1,0 +1,31 @@
+--- a/scripts/appsync/BacklightMode.m
++++ b/scripts/appsync/BacklightMode.m
+@@ -14,6 +14,13 @@
+     return originalInit(self, command, mode == 3 ? 1 : mode);
+ }
+ 
++static BOOL disableSyncBrightnessTransaction(id self, SEL command, id display) {
++    (void)self;
++    (void)command;
++    (void)display;
++    return NO;
++}
++
+ __attribute__((constructor)) static void start(void) {
+     if (strcmp(getprogname(), "backboardd")) return;
+     @autoreleasepool {
+@@ -27,5 +34,14 @@
+         }
+         originalInit = (void *)method_setImplementation(method, (IMP)initBLControl);
+         NSLog(@"[UniXNU backlight] physical brightness control selected");
++        Method syncMethod = class_getInstanceMethod(objc_getClass("BLControl"), sel_registerName("useSyncBrightnessTransactionForDisplay:"));
++        char syncType[16] = "";
++        if (syncMethod) method_getArgumentType(syncMethod, 2, syncType, sizeof(syncType));
++        if (syncMethod && method_getNumberOfArguments(syncMethod) == 3 && syncType[0] == '@') {
++            method_setImplementation(syncMethod, (IMP)disableSyncBrightnessTransaction);
++            NSLog(@"[UniXNU backlight] sync brightness transactions disabled");
++        } else {
++            NSLog(@"[UniXNU backlight] useSyncBrightnessTransactionForDisplay: ABI mismatch; skipped");
++        }
+     }
+ }

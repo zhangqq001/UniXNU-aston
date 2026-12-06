@@ -312,14 +312,14 @@ class ShengBacklight : public IOService {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
         }
-        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
+        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct are 32-bit OSNumbers in 16.16 fixed-point; as data they would be read as a float.
         if (OSData *value = OSData::withBytes(&table[2], sizeof table[2])) {
             setProperty("LmaxProduct", value);
             value->release();
         }
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
-            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
+            if (OSNumber *value = OSNumber::withNumber((uint64_t)product.nits << 16, 32)) {
                 setProperty(product.key, value);
                 value->release();
             }
