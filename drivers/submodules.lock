@@ -2,7 +2,7 @@
 # its submodules. They are cloned on the Linux build host only (scripts/fetch-aston-drivers.sh): some driver trees carry file names
 # Windows cannot hold. drivers/ShengUfs is not listed: this repository carries its own modified copy (root partition "unixnu").
 # path                       url                                              commit
-drivers/Ath12kWifi           https://github.com/UniXNU/Ath12kWifi.git         28de7b91d7a880682b777e0e3564245a99dbc3f5
+drivers/Ath12kWifi           https://github.com/UniXNU/Ath12kWifi.git         61c3fac122ccfdc54c4adc70eae93c545918928c
 drivers/QcaBluetooth         https://github.com/UniXNU/QcaBluetooth.git       22ff97f93416452335bb61badb14c762da653487
 drivers/QcomDwc3             https://github.com/UniXNU/QcomDwc3.git           e4efe95c903a737e0f5955e5b50a8fb4d2a7d718
 drivers/ShengHidInput        https://github.com/UniXNU/ShengHidInput.git      71a40e76daeae1bb4127546f96ffa7339c7a06ff
