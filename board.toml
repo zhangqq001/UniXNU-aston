@@ -132,8 +132,9 @@ kernel_args = [
   # sheng-gpu-metal=1, sheng-gpu-dcvs=1: GpuPowerProbe), each frame written by the GPU into the firmware framebuffer (sheng-fb-gpu=1
   # for LegacyDisplayProbe, fb-gpu=1 for GopFramebuffer's presenter), 8-bit BGRA in the render server (fb-bgra=1, the Metal plugin)
   # and the Metal -> Vulkan addon mounted (gpu-addon=1, zzy-native-gpu-addon-mount). The plugin writes QuartzCore's options only in a
-  # shared cache it knows (unixnu-patches/AdrenoMetal: the iPhone17,2 cache 1892D244 as well as the iPad's).
-  "sheng-gpu-power=9", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1",
+  # shared cache it knows (unixnu-patches/AdrenoMetal: the iPhone17,2 cache 1892D244 as well as the iPad's). Enable owned IO-coherent
+  # BOs (sheng-gpu-owned-coherent=1) so Turnip advertises VK_MEMORY_PROPERTY_HOST_CACHED_BIT as required by M5.0 metal2vulkan.
+  "sheng-gpu-power=9", "sheng-gpu-owned-coherent=1", "sheng-gpu-metal=1", "sheng-fb-gpu=1", "fb-gpu=1", "fb-bgra=1", "sheng-gpu-dcvs=1", "gpu-addon=1",
   # UniXNU 47ec6a5 dropped the sheng- prefix from the arguments its drivers and patches read: smp (ArmCpu), vsync and vsync-fixed
   # (GopFramebuffer), no-lc (zzyc-owner-skip-launch-constraints), data-reset (RamBlock). This board's own code keeps sheng-*.
   # The battery values come from the pack's fuel gauge (sheng-battery=2); charging itself is the battery manager in the audio DSP, so
@@ -190,7 +191,7 @@ bluetooth_target = "ios27"
 launchd_job_device_tree = []
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
-FORCE_SOFTWARE_RENDERER = "0"
+FORCE_SOFTWARE_RENDERER = "1"
 CI_ENABLE_METAL_GPU = "0"
 
 [payload.install]
