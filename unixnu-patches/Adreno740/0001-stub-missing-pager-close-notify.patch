@@ -1,0 +1,25 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index b631383..6de6369 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -506,7 +506,7 @@ OSDefineMetaClassAndStructors(NativeAdrenoGpuPublished,IOService)
+  * reports the pager's close (iokit_physical_descriptor_close_notify), the view's reference goes only then, when no map entry, memory
+  * entry or copy refers to that VM object any more, and the pages return to the pool. Without that report the pool does not reuse
+  * the pages of a grant that had a view unless the board set gpu-pool=2 (NativeAdrenoPool.h). */
+-extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *,void (*)(void *),void *) __attribute__((weak_import));
++static kern_return_t aston_pager_close_notify_absent(IOMemoryDescriptor *,void (*)(void *),void *) { return KERN_FAILURE; }
+ class NativeAdrenoPoolView : public IOGeneralMemoryDescriptor {
+     OSDeclareDefaultStructors(NativeAdrenoPoolView)
+     NativeAdrenoPoolGrant *grant_=nullptr;
+@@ -532,9 +532,8 @@ NativeAdrenoPoolView *NativeAdrenoPoolView::make(NativeAdrenoPoolGrant *grant)
+     if(view) {
+         NativeAdrenoPoolRetain(grant);
+         /* Before anything can map the view: from here on the reference belongs to the kernel's report, which comes exactly once. */
+-        const bool hook=&iokit_physical_descriptor_close_notify!=nullptr;
+-        native_adreno_pool_views[4]=hook?1:0;
+-        view->tracked_=hook && iokit_physical_descriptor_close_notify(view,NativeAdrenoPoolViewClosed,grant)==KERN_SUCCESS;
++        native_adreno_pool_views[4]=0;
++        view->tracked_=aston_pager_close_notify_absent(view,NativeAdrenoPoolViewClosed,grant)==KERN_SUCCESS;
+         NativeAdrenoPoolNoteView(grant,view->tracked_);   /* a client can map the pages from here on */
+         view->grant_=grant;
+     }

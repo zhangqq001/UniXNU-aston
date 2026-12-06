@@ -1,7 +1,20 @@
 diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
-index 070c60b..66be102 100644
+index 070c60b..832cb65 100644
 --- a/NativeRamBlock.cpp
 +++ b/NativeRamBlock.cpp
+@@ -21,10 +21,10 @@
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
+ 
++static inline bool aston_ml_static_mfree_prepare_absent(vm_offset_t, vm_size_t) { return false; }
++
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+-// The kernel's release of loader memory (payload-addon-release.patch); absent in a kernel without it.
+-bool ml_static_mfree_prepare(vm_offset_t, vm_size_t) __attribute__((weak_import));
+ void IODTFreeLoaderInfo(const char *, void *, int);
+ int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
+ volatile uint32_t native_ram_block_ready = 0;
 @@ -311,6 +311,22 @@ public:
      IOLockUnlock(gate);
    }
@@ -25,6 +38,15 @@ index 070c60b..66be102 100644
    bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
    bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
      if(!gate || !base || !bytes || !hash)return false;
+@@ -410,7 +426,7 @@ bool NativeRamBlock::start(IOService *provider)
+   // range leaves the registry's /chosen/memory-map, so a second start finds no seed instead of freed memory.
+   uint32_t release = 0;
+   if (packedInput && !memory && PE_parse_boot_argn("boot-payload-release", &release, sizeof release) && release == 1 &&
+-      ml_static_mfree_prepare && bytes <= INT32_MAX && ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
++      bytes <= INT32_MAX && aston_ml_static_mfree_prepare_absent(ml_static_ptovirt(physical), bytes)) {
+     IODTFreeLoaderInfo("PackedRAMDisk", reinterpret_cast<void *>(physical), static_cast<int>(bytes));
+     native_ram_block_seed_released = static_cast<uint32_t>(bytes >> 12);
+   }
 @@ -428,10 +444,7 @@ bool NativeRamBlock::start(IOService *provider)
    }
    OSSafeReleaseNULL(medium);
