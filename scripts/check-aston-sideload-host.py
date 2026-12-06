@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import py_compile
 import shutil
 import subprocess
@@ -259,28 +260,57 @@ def main():
         run_cli_mock_test(work)
 
         bw_text = (ROOT / "scripts/build-wifi-userspace.py").read_text()
-        for needle in ('"ProcessType": "Interactive"', '"com.apple.private.memorystatus": True', "UniXNUSideload.ipa", "SideloadApp.m"):
+        for needle in (
+            '"ProcessType": "Interactive"',
+            '"com.apple.private.memorystatus": True',
+            "UniXNUSideload.ipa",
+            "SideloadApp.m",
+            "CoreGraphics",
+            "QuartzCore",
+            "CFBundleSupportedPlatforms",
+        ):
             assert needle in bw_text, f"missing {needle} in build-wifi-userspace.py"
 
-        # On macOS CI runners with Xcode iPhoneOS SDK, syntax-and-warning check SideloadDaemon.m and SideloadApp.m too.
+        # On macOS CI runners with Xcode iPhoneOS SDK, link and codesign check both binaries cleanly.
         if sys.platform == "darwin" and shutil.which("xcrun"):
-            sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], capture_output=True, text=True)
-            if sdk.returncode == 0 and sdk.stdout.strip():
-                obj = work / "SideloadDaemon.o"
+            sdk_res = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], capture_output=True, text=True)
+            if sdk_res.returncode == 0 and sdk_res.stdout.strip():
+                sdk = sdk_res.stdout.strip()
+                sideload_dir = ROOT / "scripts/sideload"
                 subprocess.run([
-                    "xcrun", "clang", "-c", "-target", "arm64e-apple-ios27.0",
-                    "-isysroot", sdk.stdout.strip(), "-fobjc-arc", "-O2",
-                    "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "scripts/sideload"),
-                    str(ROOT / "scripts/sideload/SideloadDaemon.m"), "-o", str(obj),
+                    "xcrun", "clang", "-target", "arm64e-apple-ios27.0",
+                    "-isysroot", sdk, "-fobjc-arc", "-O2",
+                    "-Wall", "-Wextra", "-Werror", "-I", str(sideload_dir),
+                    "-framework", "Foundation",
+                    str(sideload_dir / "SideloadCore.c"),
+                    str(sideload_dir / "SideloadDaemon.m"),
+                    "-o", str(work / "unixnu-sideloadd"),
                 ], check=True)
-                app_obj = work / "SideloadApp.o"
+                app_bundle = work / "UniXNUSideload.app"
+                app_bundle.mkdir(parents=True, exist_ok=True)
                 subprocess.run([
-                    "xcrun", "clang", "-c", "-target", "arm64e-apple-ios27.0",
-                    "-isysroot", sdk.stdout.strip(), "-fobjc-arc", "-O2",
+                    "xcrun", "clang", "-target", "arm64e-apple-ios27.0",
+                    "-isysroot", sdk, "-fobjc-arc", "-O2",
                     "-Wall", "-Wextra", "-Werror",
-                    str(ROOT / "scripts/sideload/SideloadApp.m"), "-o", str(app_obj),
+                    "-framework", "Foundation", "-framework", "CoreFoundation",
+                    "-framework", "CoreGraphics", "-framework", "QuartzCore",
+                    "-framework", "UIKit", "-framework", "WebKit",
+                    str(sideload_dir / "SideloadApp.m"),
+                    "-o", str(app_bundle / "UniXNUSideload"),
                 ], check=True)
-                print("SideloadDaemon.m and SideloadApp.m arm64e iOS compile check passed.")
+                (app_bundle / "Info.plist").write_bytes(plistlib.dumps({
+                    "CFBundleExecutable": "UniXNUSideload",
+                    "CFBundleIdentifier": "org.unixnu.sideload",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleSupportedPlatforms": ["iPhoneOS"],
+                }, fmt=plistlib.FMT_BINARY))
+                subprocess.run([
+                    "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+                    "--digest-algorithm", "sha256", "--identifier", "org.unixnu.sideload",
+                    str(app_bundle),
+                ], check=True)
+                subprocess.run(["codesign", "--verify", "--strict", "--deep", str(app_bundle)], check=True)
+                print("SideloadDaemon.m and SideloadApp.m arm64e iOS link & codesign check passed.")
     print("check-aston-sideload-host: ALL PASSED")
 
 

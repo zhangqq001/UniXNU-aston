@@ -156,7 +156,9 @@ app_bin = app_bundle / "UniXNUSideload"
 subprocess.run([
     "xcrun", "clang", "-target", "arm64e-apple-ios27.0", "-isysroot", sdk,
     "-fobjc-arc", "-O2", "-Wall", "-Wextra", "-Werror",
-    "-framework", "Foundation", "-framework", "UIKit", "-framework", "WebKit",
+    "-framework", "Foundation", "-framework", "CoreFoundation",
+    "-framework", "CoreGraphics", "-framework", "QuartzCore",
+    "-framework", "UIKit", "-framework", "WebKit",
     str(sideload_src / "SideloadApp.m"), "-o", str(app_bin),
 ], check=True)
 app_bin.chmod(0o755)
@@ -172,10 +174,12 @@ app_bin.chmod(0o755)
     "CFBundleName": "UniXNU 侧载",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": "1.0",
+    "CFBundleSupportedPlatforms": ["iPhoneOS"],
     "CFBundleVersion": "1",
     "LSRequiresIPhoneOS": True,
-    "MinimumOSVersion": "27.0",
+    "MinimumOSVersion": "17.0",
     "UIDeviceFamily": [1, 2],
+    "UIRequiredDeviceCapabilities": ["arm64"],
     "UILaunchScreen": {},
     "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
     "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {"CFBundleIconFiles": ["AppIcon60x60"]}},
