@@ -61,9 +61,63 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root",
     "Umask": 0o77, "ProcessType": "Interactive"}
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
+
+sideload_src = root / "scripts/sideload"
+sideload_bin = out / "bin/unixnu-sideloadd"
+sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], check=True,
+                     capture_output=True, text=True).stdout.strip()
+sideload_flags = [
+    "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-fobjc-arc", "-O2",
+    "-Wall", "-Wextra", "-Werror", "-I", str(sideload_src), "-framework", "Foundation",
+]
+subprocess.run([
+    "xcrun", "clang", *sideload_flags,
+    str(sideload_src / "SideloadCore.c"),
+    str(sideload_src / "SideloadDaemon.m"),
+    "-o", str(sideload_bin),
+], check=True)
+sideload_bin.chmod(0o755)
+sideload_entitlements = out / "sideload-entitlements.plist"
+sideload_entitlements.write_bytes(plistlib.dumps({
+    "application-identifier": "org.unixnu.sideloadd",
+    "platform-application": True,
+    "com.apple.private.security.no-container": True,
+    "com.apple.private.mobileinstall.allowedSPI": [
+        "Install", "InstallForLaunchServices",
+        "Uninstall", "UninstallForLaunchServices",
+        "Lookup", "Browse",
+    ],
+    "com.apple.lsapplicationworkspace.rebuildappdatabases": True,
+    "com.apple.security.exception.mach-lookup.global-name": [
+        "com.apple.mobile.installd",
+        "com.apple.lsd.mapdb",
+        "com.apple.lsd.modifydb",
+        "com.apple.lsd.xpc",
+        "com.apple.installcoordinationd",
+    ],
+}))
+subprocess.run([
+    "codesign", "--force", "--sign", "-", "--pagesize", "4096",
+    "--digest-algorithm", "sha256", "--identifier", "org.unixnu.sideloadd",
+    "--entitlements", sideload_entitlements, sideload_bin,
+], check=True)
+subprocess.run(["codesign", "--verify", "--strict", sideload_bin], check=True)
+sideload_detail = subprocess.run(["codesign", "--display", "--verbose=4", sideload_bin], check=True,
+                                 capture_output=True, text=True).stderr
+sideload_match = re.search(r"^CDHash=([0-9a-f]{40})$", sideload_detail, re.M)
+if not sideload_match: raise SystemExit("signed unixnu-sideloadd has no CDHash")
+sideload_job = {
+    "Label": "org.unixnu.sideloadd",
+    "ProgramArguments": ["/usr/libexec/unixnu-sideloadd", "--port", "8787"],
+    "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5, "UserName": "root",
+    "ProcessType": "Background",
+}
+(out / "daemons/org.unixnu.sideloadd.plist").write_bytes(plistlib.dumps(sideload_job))
+
 files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({"built": True, "target": args.target,
     "cdhash": match[1], "hardware_verified": False, "firmware_prefix": firmware_prefix,
+    "sideload": {"cdhash": sideload_match[1], "label": sideload_job["Label"], "port": 8787},
     "files": {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
     "supplicant": json.loads((component / "out/wpa-ios/report.json").read_text())}, indent=2) + "\n")
-print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}")
+print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}; sideload CDHash {sideload_match[1]}")

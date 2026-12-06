@@ -206,6 +206,7 @@ jobs:
           python3 UniXNU-aston/scripts/check-gpu-power-host.py
           python3 UniXNU-aston/scripts/check-aston-display-window.py
           python3 UniXNU-aston/scripts/check-aston-backlight-pm-host.py
+          python3 UniXNU-aston/scripts/check-aston-sideload-host.py
           PYTHONPATH=UniXNU/scripts python3 UniXNU/scripts/test-runtime-inputs.py
       - name: GPU userspace cache
         id: gpu-cache
