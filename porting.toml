@@ -494,7 +494,7 @@ status = "planned"
 components = []
 paths = ["package/*Camera*", "package/BootWatchdogPolicy.c", "package/BootLog.c", "package/LegacyDisplayProbe.cpp", "scripts/*camera*", "scripts/build-gop-legacy-display-27.py", "scripts/check-aston-board-objects.py"]
 inputs = ["PJE110 camera wiring from the live Android FDT, module configuration from the installed camera HAL, and SM8550 CAMSS register and clock definitions.", "The XNU port needs sensor power and CCI control, CSIPHY and CSID, VFE raw capture with DMA, and a capture provider compatible with iOS 27.0.1."]
-configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and reports the result and cleanup in the kernel and retained boot logs.", "The XNU image disables com.apple.cameracaptured through sheng-disable-jobs in PE_builtin_boot_args."]
+configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The XNU image disables com.apple.cameracaptured through sheng-disable-jobs in PE_builtin_boot_args."]
 procedure = ["Match the Android probe and streaming logs to the FDT, then use scripts/extract-aston-camera-mode.py with the installed module to export the power sequence and preview register table.", "Bring up one raw stream through CAMSS and check frame sizes, timestamps and DMA completion before connecting the iOS capture provider."]
 findings = [
     "The live Android FDT enables four sensor slots. Slots 0 and 1 use CCI0 at 0x0ac15000, masters 0 and 1 and CSIPHY indices 2 and 3. Slots 2 and 3 use CCI1 at 0x0ac16000, masters 0 and 1 and CSIPHY indices 4 and 1. Each slot requests a 19.2 MHz sensor clock.",
@@ -683,6 +683,11 @@ next_action = ["Read [data mount capacity], [data] and sheng-exit records after 
 kind = "source"
 reference = "scripts/read-sheng-log.py"
 result = "Implementation and configuration described in this section"
+
+[[area.evidence]]
+kind = "source"
+reference = "package/AstonCameraProbe.cpp"
+result = "The opt-in camera probe reports the failed stage or chip ID in IORegistry and records the result to the retained boot log."
 
 
 [[area.evidence]]

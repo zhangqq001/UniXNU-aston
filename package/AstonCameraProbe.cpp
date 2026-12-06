@@ -5,6 +5,7 @@
 // diagnostic so CCI's command queues are independent of the first ID test.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
@@ -301,6 +302,23 @@ int identify(SensorPower &power, SensorBus &bus) {
     return -8;
 }
 
+void publishResult() {
+    IOService *root = IOService::getServiceRoot();
+    if (!root) return;
+    IOService *report = new IOService;
+    if (!report) return;
+    if (report->init()) {
+        report->setName("AstonCameraProbe");
+        report->setProperty("ProbeStage", static_cast<uint32_t>(aston_camera_probe_stats[0]), 32);
+        report->setProperty("ChipID", static_cast<uint32_t>(aston_camera_probe_stats[1]), 32);
+        report->setProperty("Attempts", static_cast<uint32_t>(aston_camera_probe_stats[2]), 32);
+        report->setProperty("TitanGDSCR", static_cast<uint32_t>(aston_camera_probe_stats[3]), 32);
+        report->setProperty("CleanupComplete", aston_camera_probe_stats[4] == 1);
+        if (report->attach(root)) report->registerService();
+    }
+    report->release();
+}
+
 void run(void *, wait_result_t) {
     IOSleep(8000);
     SensorPower power;
@@ -311,6 +329,7 @@ void run(void *, wait_result_t) {
     }
     aston_camera_probe_stats[4] = power.stop() ? 1 : -1;
     aston_camera_probe_stats[0] = result;
+    publishResult();
     IOLog("[aston-camera] stage=%d id=0x%x attempts=%d cleanup=%d\n", result,
           static_cast<unsigned>(aston_camera_probe_stats[1]), aston_camera_probe_stats[2], aston_camera_probe_stats[4]);
 }
@@ -318,7 +337,8 @@ void run(void *, wait_result_t) {
 
 extern "C" void aston_camera_probe(void) {
     unsigned requested = 0;
-    if (!PE_parse_boot_argn("aston-camera", &requested, sizeof requested) || requested != 1) return;
+    if (!PE_parse_boot_argn("aston-camera", &requested, sizeof requested) || requested != 1
+        || aston_camera_probe_stats[0]) return;
     aston_camera_probe_stats[0] = 1;
     thread_t thread;
     if (kernel_thread_start(run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
