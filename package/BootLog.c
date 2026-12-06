@@ -102,6 +102,7 @@ extern volatile int32_t armcpu_idle_info[4] __attribute__((weak_import));
 extern volatile uint32_t armcpu_idle_stats[8][16] __attribute__((weak_import));
 // The display path survey (AstonDisplaySurvey.cpp, aston-dpu=1).
 extern volatile int32_t aston_dpu_survey[16] __attribute__((weak_import));
+extern volatile int32_t aston_camera_probe_stats[5] __attribute__((weak_import));
 extern uint32_t *aston_dpu_dump __attribute__((weak_import));
 extern volatile uint32_t aston_dpu_dump_words __attribute__((weak_import));
 extern volatile int native_staged_union_stage __attribute__((weak_import));
@@ -545,6 +546,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       n += snprintf(row + n, sizeof row - (size_t)n, " c%u %u/%u/%u/%u %ums %uus k%u n%u/%u/%u/%u/%u f%u", c, s[0], s[1], s[2], s[3], s[7], s[5],
                     s[6], s[8], s[9], s[10], s[11], s[12], s[13]);
     }
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&aston_camera_probe_stats && aston_camera_probe_stats[0]) {
+    char row[128];
+    snprintf(row, sizeof row, "[aston-camera] st=%d id=%x tries=%d titan=%x cleanup=%d",
+             aston_camera_probe_stats[0], (unsigned)aston_camera_probe_stats[1], aston_camera_probe_stats[2],
+             (unsigned)aston_camera_probe_stats[3], aston_camera_probe_stats[4]);
     at = put(out, at, cap, row, sizeof row);
   }
   // The display path survey (AstonDisplaySurvey.cpp): stage, words kept, segments, MDSS GDSCR, MDP clock CBCR, CTL 0 INTF/FETCH_PIPE/DSC/
