@@ -621,7 +621,7 @@ const char *sideload_index_html(void) {
         "    const hex=n=>n==null?'-':'0x'+(n>>>0).toString(16);\n"
         "    const cp=st.camera_probe||{};\n"
         "    document.getElementById('statusLine').textContent='端口 '+st.port+' | IP: '+(st.ips||[]).join(', ')+' | appinst: '+(st.appinst_ok?'就绪':'缺失')+' | 卡住占位: '+st.stuck_placeholders+' | 用户应用: '+st.user_apps+' | jetsam_rc: '+st.jetsam_rc+' | 桌面App: '+(st.self_app_installed?'已装':(st.self_app_log||'未装'));\n"
-        "    document.getElementById('cameraLine').textContent=cp.present?('摄像头探测: stage='+cp.ProbeStage+' id='+hex(cp.ChipID)+' tries='+(cp.Attempts||0)+' clean='+(cp.CleanupComplete?1:0)+' titan='+hex(cp.TitanGDSCR)+'/'+hex(cp.TitanCfgGDSCR)+' ahb='+hex(cp.CameraAhbBefore)+'>'+hex(cp.CameraAhbAfter)+' xo='+hex(cp.CameraXoBefore)+'>'+hex(cp.CameraXoAfter)+' mclk='+hex(cp.Mclk2Branch)):'摄像头探测: 未触发'+(cp.error?' ('+cp.error+')':'');\n"
+        "    document.getElementById('cameraLine').textContent=cp.present?('摄像头探测: stage='+cp.ProbeStage+' id='+hex(cp.ChipID)+' tries='+(cp.Attempts||0)+' clean='+(cp.CleanupComplete?1:0)+' titan='+hex(cp.TitanGDSCR)+'/'+hex(cp.TitanCfgGDSCR)+' ta='+hex(cp.TitanGdscAfter)+' rpmh='+hex(cp.RpmhVotes)+' mm='+hex(cp.Mm0Mm1Before)+' cci='+hex(cp.CciHwVersion)+' ahb='+hex(cp.CameraAhbBefore)+'>'+hex(cp.CameraAhbAfter)+' xo='+hex(cp.CameraXoBefore)+'>'+hex(cp.CameraXoAfter)+' mclk='+hex(cp.Mclk2Branch)):'摄像头探测: 未触发'+(cp.error?' ('+cp.error+')':'');\n"
         "  }catch(e){document.getElementById('statusLine').textContent='状态读取失败: '+e;}\n"
         "  try{\n"
         "    const sys=await apiJson('/api/system-apps');\n"

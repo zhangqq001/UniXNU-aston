@@ -619,10 +619,11 @@ static NSDictionary *sl_read_camera_probe(void) {
     NSMutableDictionary *out = [NSMutableDictionary dictionaryWithObject:@YES forKey:@"present"];
     NSArray<NSString *> *keys = @[
         @"ProbeStage", @"ChipID", @"Attempts",
-        @"TitanGDSCR", @"TitanCfgGDSCR",
+        @"TitanGDSCR", @"TitanCfgGDSCR", @"TitanGdscAfter",
         @"CameraAhbBefore", @"CameraAhbAfter",
         @"CameraXoBefore", @"CameraXoAfter",
-        @"Mclk2Branch", @"CleanupComplete",
+        @"Mclk2Branch", @"RpmhVotes", @"Mm0Mm1Before",
+        @"CciHwVersion", @"AxiClks", @"CleanupComplete",
     ];
     for (NSString *k in keys) {
         id v = rawProps[k];
