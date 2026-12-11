@@ -1200,6 +1200,7 @@ static void sl_handle_client(int fd) {
         char modeBuf[32] = "tpg";
         (void)sideload_extract_query_param(hdr.query, "mode", modeBuf, sizeof(modeBuf));
         uint32_t camMode = (strcmp(modeBuf, "imx890") == 0) ? ASTON_CAM_MODE_IMX890 : ASTON_CAM_MODE_TPG;
+        NSString *modeStr = (camMode == ASTON_CAM_MODE_IMX890) ? @"imx890" : @"tpg";
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
             const SlIoKit *ik = sl_iokit();
@@ -1276,7 +1277,7 @@ static void sl_handle_client(int fd) {
                 }
             }
             gCamModeActive = camMode;
-            res = @{@"ok": @YES, @"mode": @(modeBuf), @"status": sl_cam_status_dict(&st)};
+            res = @{@"ok": @YES, @"mode": modeStr, @"status": sl_cam_status_dict(&st)};
         });
         sl_send_json_obj(fd, [res[@"ok"] boolValue] ? 200 : 500,
                          [res[@"ok"] boolValue] ? "OK" : "Internal Server Error", res);
