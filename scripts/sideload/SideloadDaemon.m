@@ -1141,7 +1141,7 @@ static void sl_handle_client(int fd) {
     if (strcmp(hdr.method, "GET") == 0 && strcmp(hdr.path, "/api/camera/status") == 0) {
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
-            AstonCamStatus st{};
+            AstonCamStatus st = {0};
             int32_t rc = sl_cam_get_status_locked(&st);
             BOOL tbl = [NSFileManager.defaultManager isReadableFileAtPath:kCamTablePath];
             res = @{
@@ -1216,7 +1216,7 @@ static void sl_handle_client(int fd) {
                     return;
                 }
             }
-            AstonCamStatus st{};
+            AstonCamStatus st = {0};
             size_t outSz = sizeof(st);
             uint64_t modeArg = camMode;
             rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_POWER_ON, &modeArg, 1, NULL, 0, NULL, NULL, &st, &outSz);
@@ -1237,7 +1237,7 @@ static void sl_handle_client(int fd) {
                     return;
                 }
             }
-            AstonCamStartReq req{};
+            AstonCamStartReq req = {0};
             if (camMode == ASTON_CAM_MODE_IMX890) {
                 req.mode = ASTON_CAM_MODE_IMX890;
                 req.width = 4096u;
@@ -1314,14 +1314,14 @@ static void sl_handle_client(int fd) {
         uint32_t bayerOrder = (uint32_t)strtoul(bayerBuf, NULL, 10);
         __block NSData *jpg = nil;
         __block int32_t errRc = -1;
-        __block AstonCamFrameInfo fi{};
+        __block AstonCamFrameInfo fi = {0};
         dispatch_sync(gOpQueue, ^{
             const SlIoKit *ik = sl_iokit();
             if (!gCamConn || !gCamMapAddr[0] || !gCamMapAddr[1] || !ik->ready) {
                 errRc = -19;
                 return;
             }
-            AstonCamStatus st{};
+            AstonCamStatus st = {0};
             if (sl_cam_get_status_locked(&st) != 0 || !st.stream_active) {
                 errRc = -19;
                 return;
@@ -1351,7 +1351,7 @@ static void sl_handle_client(int fd) {
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
             const SlIoKit *ik = sl_iokit();
-            AstonCamStatus st{};
+            AstonCamStatus st = {0};
             if (gCamConn && ik->ready) {
                 if (gCamModeActive == ASTON_CAM_MODE_IMX890) {
                     NSDictionary *tbl = sl_cam_load_table_locked();
