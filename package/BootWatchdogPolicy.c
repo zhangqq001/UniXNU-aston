@@ -25,14 +25,13 @@ static const char lite_jobs[]=
  "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
- // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes), passd crashes,
- // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
- // the icons missing (seen on hardware), so the usual lite policy keeps it enabled. coreduetd keeps one thread above 50 % of a core for the whole boot
- // (the kernel's "burning CPU" report in i480 to i556), holding a big core and the P domain at its top clock.
- // iPhone17,2 runs the same daemon as fairplayd.H2 (aston iOS boot 7: relaunched every 10 s, the launchd throttle, and Freeform's main
- // thread blocked on its com.apple.fairplayd.versioned service "throttled by launchd" until the app watchdog killed it).
- "com.apple.fairplayd.A2,com.apple.fairplayd.H2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.eyereliefd,"
+ // Crash loops seen on hardware (int-176): passd crashes, obliteration is a data-wipe daemon with nothing to do here.
+ // iconservicesagent also dies in CI::GLContext::init, but disabling it leaves the icons missing (seen on hardware), so the usual
+ // lite policy keeps it enabled. coreduetd keeps one thread above 50 % of a core for the whole boot (the kernel's "burning CPU" report
+ // in i480 to i556), holding a big core and the P domain at its top clock. fairplayd.A2 is disabled on iPad; on iPhone17,2
+ // fairplayd.H2 and adid are left enabled for Apple ID sign-in with FairPlayIOKit + SoftwareAES 0x899 + vmm-hide.
+ "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
@@ -46,7 +45,7 @@ static const char lite_jobs[]=
 // it held a GPU client and wrote denied trace files every 5 s). The scheduler hygiene checks of a development kernel trace instead
 // of panicking, as a shipping (release) kernel has none: an interrupts-off window of 786 us in a work queue thread's priority change
 // panicked the board (untagged-203fd45bf).
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured,com.apple.audiomxd sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 sheng-disable-watchdogd=1 sheng-lite=1";
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 sheng-disable-jobs=com.apple.cameracaptured,com.apple.audiomxd sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040 sheng-disable-watchdogd=1 sheng-lite=1 vmm-hide=adid,fairplayd,fairplayd.H2,fairplaydeviceidentityd,akd";
 static char policy[3584],jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 

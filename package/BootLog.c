@@ -103,6 +103,10 @@ extern volatile uint32_t armcpu_idle_stats[8][16] __attribute__((weak_import));
 // The display path survey (AstonDisplaySurvey.cpp, aston-dpu=1).
 extern volatile int32_t aston_dpu_survey[16] __attribute__((weak_import));
 extern volatile int32_t aston_camera_probe_stats[24] __attribute__((weak_import));
+extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
+extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
+extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
+extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
 extern uint32_t *aston_dpu_dump __attribute__((weak_import));
 extern volatile uint32_t aston_dpu_dump_words __attribute__((weak_import));
 extern volatile int native_staged_union_stage __attribute__((weak_import));
@@ -574,6 +578,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (unsigned)aston_camera_probe_stats[19], aston_camera_probe_stats[20],
              (unsigned)aston_camera_probe_stats[21], (unsigned)aston_camera_probe_stats[22],
              aston_camera_probe_stats[23], aston_camera_probe_stats[4]);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&native_aes_fairplay_key_uses || &native_vmm_hide_hits) {
+    char row[160];
+    snprintf(row, sizeof row, "[aston-appleid] fp0x899=%u unsup=%u last=%x vmmh=%u",
+             &native_aes_fairplay_key_uses ? (unsigned)native_aes_fairplay_key_uses : 0u,
+             &native_aes_unsupported_key ? (unsigned)native_aes_unsupported_key : 0u,
+             &native_aes_last_unsupported_selector ? (unsigned)native_aes_last_unsupported_selector : 0u,
+             &native_vmm_hide_hits ? (unsigned)native_vmm_hide_hits : 0u);
     at = put(out, at, cap, row, sizeof row);
   }
   // The display path survey (AstonDisplaySurvey.cpp): stage, words kept, segments, MDSS GDSCR, MDP clock CBCR, CTL 0 INTF/FETCH_PIPE/DSC/
@@ -1945,6 +1958,7 @@ static size_t log_groups_filter(char *text, size_t length) {
           || !strncmp(text + in, "[aston]", 7)
           || !strncmp(text + in, "[aston-bl]", 10)
           || !strncmp(text + in, "[aston-camera]", 14)
+          || !strncmp(text + in, "[aston-appleid]", 15)
           || ((log_group_on >> log_tag_group(text + in + 1)) & 1);
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}
