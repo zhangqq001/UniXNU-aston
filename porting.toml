@@ -534,12 +534,13 @@ findings = [
     "The second XNU boot returned stage -73. GCC camera AHB read 0x80000003 and XO read 0x00000001, with zero bus attempts and complete cleanup. The Kalama clock driver identifies bit 1 of the AHB register as hardware gating. The probe accepts an enabled hardware-gated AHB clock and polls CLK_OFF for software-gated operation.",
     "Device test 20261206-205914 recorded zeroed aston-probe output because default kernel_args omitted aston-camera=1 and BootLog dropped [aston-camera] without log-display=1. Default kernel_args now enable aston-camera=1, BootLog always retains [aston-camera], and AstonCameraProbe now enables CAM_CC_GDSC_CLK (0x1419c) and CAM_CC_SLEEP_CLK (0x142cc) before transitioning Titan GDSC and expands post-reset settling to 10 ms.",
     "Device test 20261207-194451 returned stage -75 with titan=22f801/50e0000, ahb=80000003, xo=1, and complete cleanup. In OnePlus kalama.dtsi and Linux sm8550.dtsi, cam_cc_titan_top_gdsc requires VDD_MM_MXC_VOTER_LEVEL (mxc.lvl and mmcx.lvl), MMSS_NOC MM1/MM0 BCM votes, and GCC camera HF/SF AXI branches. Round 4 votes those RPMh and AXI prerequisites before toggling Titan GDSC, sets PMIC5 HPM mode (7) on sensor LDOs, and reads CCI0 CCI_HW_VERSION (0x0ac15000).",
+    "Device test of cdd2611 on 2026-12-11 verified ProbeStage=5, ChipID=0x0890 (IMX890 on attempt 1), CciHwVersion=0x10070000, TitanGdscAfter=0xf822f800 (Phase 1 mxc.lvl + MM0/MM1 without needing mmcx.lvl TURBO), Mclk2Branch=0x1, AxiClks=0x80018001, and CleanupComplete=True.",
+    "Stage 2 adds CAM_CC_PLL0 (Lucid OLE), hardware CCI0 Master 0 Queue 0, apps_smmu bypass for IFE (0x800/0x820), VFE-LITE0 + CSID-LITE0 + TPG13 self-test, CSIPHY2 3-phase C-PHY 2.1.2 for IMX890, AstonCamera IOUserClient (AstonCameraService.cpp / AstonCameraAbi.h), and a live viewfinder/capture UI in unixnu-sideloadd.",
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
-    "The Aston XNU target has no CAMSS capture driver or iOS camera provider.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["Probe results and frame production are verified under Android. XNU reached Titan GDSC enable (-75 on Round 3); IMX890 chip ID read, CCI0 access, and CAMSS raw capture remain pending."]
-next_action = ["Boot Round 4 with aston-camera=1 and inspect [aston-camera] and unixnu-sideloadd /api/status for IMX890 0x0890, rpmh/mm/axi snapshots, and CCI0 CCI_HW_VERSION, then implement CAMSS CSIPHY2/IFE2 capture from extracted IMX890 mode 1 tables."]
+limits = ["Round 4 hardware probe (IMX890 0x0890 + CCI0 0x10070000) is verified on device. Stage 2 TPG13 + CSIPHY2/IMX890 frame capture and unixnu-sideloadd live viewfinder await device verification."]
+next_action = ["Build Stage 2 on the pinned macOS runner, flash to sda15, verify TPG13 self-test in AstonCameraProbe, upload extracted imx890-preview.json via /api/camera/table, and capture live IMX890 frames in UniXNUSideload."]
 
 [[area.evidence]]
 kind = "source"

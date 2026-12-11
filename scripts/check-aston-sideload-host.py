@@ -84,6 +84,8 @@ static void test_http_and_validation(void) {
     assert(strcmp(jbuf, "a\\\"b\\\\c\\n\\t") == 0);
     assert(strstr(sideload_index_html(), "/api/system-apps/repair") != NULL);
     assert(strstr(sideload_index_html(), "id=\"cameraLine\"") != NULL);
+    assert(strstr(sideload_index_html(), "id=\"camPreview\"") != NULL);
+    assert(strstr(sideload_index_html(), "/api/camera/frame.jpg") != NULL);
 }
 
 static void test_streaming(const char *tmp_dir) {
@@ -280,8 +282,9 @@ def main():
                 subprocess.run([
                     "xcrun", "clang", "-target", "arm64e-apple-ios27.0",
                     "-isysroot", sdk, "-fobjc-arc", "-O2",
-                    "-Wall", "-Wextra", "-Werror", "-I", str(sideload_dir),
-                    "-framework", "Foundation",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-I", str(sideload_dir), "-I", str(ROOT / "package"),
+                    "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "ImageIO",
                     str(sideload_dir / "SideloadCore.c"),
                     str(sideload_dir / "SideloadDaemon.m"),
                     "-o", str(work / "unixnu-sideloadd"),

@@ -530,7 +530,7 @@ for stem, extra in [('AstonBootScreen', ('-I', str(FONT))), ('AstonDisplayWindow
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in ([('WifiNet', ('-I', str(WIFI / 'include')))] if WITH_WIFI else []) + [
-        ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ())]:
+        ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ()), ('AstonCameraService', ())]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])

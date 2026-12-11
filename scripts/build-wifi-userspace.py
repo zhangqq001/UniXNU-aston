@@ -71,7 +71,8 @@ sdk = subprocess.run(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], check=Tr
                      capture_output=True, text=True).stdout.strip()
 sideload_flags = [
     "-target", "arm64e-apple-ios27.0", "-isysroot", sdk, "-fobjc-arc", "-O2",
-    "-Wall", "-Wextra", "-Werror", "-I", str(sideload_src), "-framework", "Foundation",
+    "-Wall", "-Wextra", "-Werror", "-I", str(sideload_src), "-I", str(root / "package"),
+    "-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "ImageIO",
 ]
 subprocess.run([
     "xcrun", "clang", *sideload_flags,

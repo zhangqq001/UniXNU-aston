@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 CPP = ['TouchProbe', 'ButtonProbe', 'BatteryProbe', 'ShengBattery', 'AstonDisplayWindow', 'AstonStorageTraits', 'AstonPanel',
-       'AstonDisplaySurvey', 'AppleARMBacklight', 'BacklightProbe', 'CpuFreqProbe', 'AstonCameraProbe']
+       'AstonDisplaySurvey', 'AppleARMBacklight', 'BacklightProbe', 'CpuFreqProbe', 'AstonCameraProbe', 'AstonCameraService']
 C = ['S3910', 'AstonGaugeBus', 'AstonGauge', 'BootLog', 'AstonHaltRestart', 'AstonSocBackup']
 # With BSD flags, as build-sheng-source-storage.py compiles them (the VFS readers).
 BSD = ['WifiFirmware']
