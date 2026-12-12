@@ -17,7 +17,12 @@ procedure = ["Run the package workflow with the original installation seed, then
 findings = ["ArmCpu 93a5030 defaults armcpu-edge to zero, skipping ml_cpu_init_completed. Aston now selects armcpu-edge=1 after fixing the board Edge matrix.", "The RamBlock fix is applied to an isolated build-tree copy; revision and normalized source SHA-256 are checked and source.json records the patched input. Shared checkouts and source pins are unchanged.", "Device test 20261206-205914 showed BootLog filtered out [aston], [aston-camera], and backlight rows unless log-display=1/log-sys=1 were passed, and aston-camera=1 was absent from default kernel_args. Default kernel_args now enable aston-camera=1, BootLog emits [aston-bl] alongside [aston] and always keeps [aston], [aston-bl], and [aston-camera], and unixnu-sideloadd runs Interactive with raised Jetsam limit and installs the UniXNUSideload WebKit launcher app.", "Device test 20261207-194451 confirmed unixnu-sideloadd (pid 49) remained alive listening on port 8787 through 378 s without Jetsam kills, [aston-bl] handled 59 requests with zero errors (lvl=1651), and BootLog preserved [aston-camera] output."]
 completion = ["All source pins resolve; every selected component has a record; status shows the intended overrides and patch order."]
 limits = ["No local.toml or unixnu.lock was present during this change. Full macOS kernel compilation and device results remain pending."]
-next_action = ["Build the branch on the pinned macOS runner using the existing Data seed and verify Round 4 camera Titan GDSC bring-up, IMX890 0x0890 read, and CCI0 HW version."]
+next_action = ["Build on the pinned macOS runner with the preserved Data seed. Verify hardware CCI0 and RAW10 capture on PJE110."]
+
+[[area.evidence]]
+kind = "source"
+reference = ".github/workflows/package.yml"
+result = "The camera host check runs before the kernel build. An optional base64 DER recipient certificate selects CMS encryption for the compressed images and suppresses the separate installation seed artifact. Seed restoration uses the existing workflow cache."
 
 [[area.evidence]]
 kind = "source"
@@ -30,15 +35,10 @@ kind = "source"
 reference = "scripts/check-boot-watchdog-policy.py"
 result = "The sheng-lite=2 profile disables com.apple.iconservices.iconservicesagent in addition to the sheng-lite=1 jobs."
 
-[[area.evidence]]
-kind = "device"
-reference = "20261206-205914.zip"
-result = "Boot log showed SHLOG001 healthy (132 rounds, 0 errors), Weather (pid 298) launching, and unixnu-sideloadd hitting 6 MiB InactiveHard Jetsam limits every 22 s with aston-probe empty until aston-camera=1 and BootLog tag retention are enabled."
-
-[[area.evidence]]
-kind = "device"
-reference = "20261207-194451.zip"
-result = "SHLOG001 healthy (182 rounds, 362 s, 0 errors); unixnu-sideloadd (pid 49) stayed alive without Jetsam kills and served the web UI; [aston-bl] reported st=4 req=59 lvl=1651 err=0; BootLog preserved [aston-camera] telemetry."
+# The two local archives have no pinned revision or command. Keep their findings above.
+# 20261206-205914.zip: SHLOG001 132 rounds, 0 errors. Weather launched. The 6 MiB
+# Jetsam limit killed unixnu-sideloadd every 22 s. The camera report was empty.
+# 20261207-194451.zip: SHLOG001 182 rounds, 362 s, 0 errors. The UI and logs worked.
 
 [[area.evidence]]
 kind = "device"
@@ -517,7 +517,7 @@ result = "Reference sheng observation, not aston verification: Playback and reco
 id = "camera"
 status = "planned"
 components = []
-paths = ["package/*Camera*", "package/BootWatchdogPolicy.c", "package/BootLog.c", "package/LegacyDisplayProbe.cpp", "scripts/*camera*", "scripts/build-gop-legacy-display-27.py", "scripts/check-aston-board-objects.py"]
+paths = ["package/*Camera*", "package/BootWatchdogPolicy.c", "package/BootLog.c", "package/LegacyDisplayProbe.cpp", "scripts/*camera*", "scripts/build-gop-legacy-display-27.py", "scripts/check-aston-board-objects.py", "scripts/sideload/SideloadCore.c", "scripts/sideload/SideloadDaemon.m", "scripts/check-aston-sideload-host.py"]
 inputs = ["PJE110 camera wiring from the live Android FDT, module configuration from the installed camera HAL, and SM8550 CAMSS register and clock definitions.", "The XNU port needs sensor power and CCI control, CSIPHY and CSID, VFE raw capture with DMA, and a capture provider compatible with iOS 27.0.1."]
 configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The XNU image disables com.apple.cameracaptured through sheng-disable-jobs in PE_builtin_boot_args."]
 procedure = ["Match the Android probe and streaming logs to the FDT, then use scripts/extract-aston-camera-mode.py with the installed module to export the power sequence and preview register table.", "Bring up one raw stream through CAMSS and check frame sizes, timestamps and DMA completion before connecting the iOS capture provider."]
@@ -537,10 +537,29 @@ findings = [
     "Device test of cdd2611 on 2026-12-11 verified ProbeStage=5, ChipID=0x0890 (IMX890 on attempt 1), CciHwVersion=0x10070000, TitanGdscAfter=0xf822f800 (Phase 1 mxc.lvl + MM0/MM1 without needing mmcx.lvl TURBO), Mclk2Branch=0x1, AxiClks=0x80018001, and CleanupComplete=True.",
     "Stage 2 adds CAM_CC_PLL0 (Lucid OLE), hardware CCI0 Master 0 Queue 0, apps_smmu bypass for IFE (0x800/0x820), VFE-LITE0 + CSID-LITE0 + TPG13 self-test, CSIPHY2 3-phase C-PHY 2.1.2 for IMX890, AstonCamera IOUserClient (AstonCameraService.cpp / AstonCameraAbi.h), and a live viewfinder/capture UI in unixnu-sideloadd.",
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
+    "On 8b71cf9 the GPIO read returned 0x0890 on the first attempt. The hardware CCI ID stayed zero and the IMX890 power request returned -8. The TPG counter reached 398 and three JPEGs showed random pixels. The PJE110 device tree selects cam-tpg1031. Its RAW10 encoding starts at bit 28 and mode 8 selects color bars.",
+    "CCI0 now uses the Ace 3 command opcodes for addressed reads and locked writes. The probe publishes CciResult and CciIrq before the first runtime stream. The on-device app and USB client use the loopback camera endpoints. Status includes a sampled frame hash so a client can check for changing buffers without retrieving a photograph.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["Round 4 hardware probe (IMX890 0x0890 + CCI0 0x10070000) is verified on device. Stage 2 TPG13 + CSIPHY2/IMX890 frame capture and unixnu-sideloadd live viewfinder await device verification."]
-next_action = ["Build Stage 2 on the pinned macOS runner, flash to sda15, verify TPG13 self-test in AstonCameraProbe, upload extracted imx890-preview.json via /api/camera/table, and capture live IMX890 frames in UniXNUSideload."]
+limits = ["GPIO sensor identification and TPG DMA have run on PJE110. Hardware CCI, the corrected bar pattern and IMX890 RAW10 streaming need device verification. The native Apple camera daemon remains disabled."]
+next_action = ["Verify CciResult=0 and NativeCciId=0x0890 in AstonCameraProbe, inspect a TPG JPEG for stationary bars and check changing 4096 by 3072 IMX890 buffers through the USB camera status endpoint."]
+
+[[area.evidence]]
+kind = "source"
+reference = "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/3825cc10940c64878b095b0fff8d85809c4c3ad2/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_cci/cam_cci_dev.h#L257-L268"
+result = "The CCI command enum specifies the low nibble of each queue word for the register address, repeated start and data phases."
+
+[[area.evidence]]
+kind = "source"
+reference = "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/3825cc10940c64878b095b0fff8d85809c4c3ad2/vendor/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_tpg/tpg_hw/tpg_hw_v_1_3/tpg_hw_v_1_3.c#L106-L129"
+result = "Mode 4 selects random pixels. Mode 8 selects color bars."
+
+[[area.evidence]]
+kind = "device"
+reference = "reports/aston-camera-8b71cf9.txt"
+revision = "8b71cf9a76a42e0de77af5d8e28e03f66b3af432"
+command = "idevicediagnostics ioregentry AstonCameraProbe"
+result = "The GPIO read found 0x0890, NativeCciId was zero and TPG13 reported one completion during the boot probe."
 
 [[area.evidence]]
 kind = "source"
@@ -633,7 +652,12 @@ procedure = ["Build kernel and package, then payload with --unique-chip-id and t
 findings = ["The build stages a hash-checked RamBlock copy before all consumers. source.json records its source revision and patch digest.", "Existing Data seed identity is preserved; a normal rebuild must not request init_data or choose an erase action.", "XnuPrelink keeps retained kexts at their collection addresses, so each native segment must fit before the first retained kext segment of its root. The iPhone17,2 24A446 collection, with this board's roots, leaves 11872 KiB for __TEXT_EXEC and __KLD, 1165 KiB for __DATA_CONST and __LASTDATA_CONST (to AppleARMPlatform), and 1872 KiB for __DATA (to Libm, which IOAVFamily needs). The iPad17,3 collection leaves 11968, 1571 and 1952 KiB.", "The iPadOS build b5bb234 needs 11888, 1392 and 1920 KiB there. The iOS build leaves out the WiFi stack (893 KiB code, 75 KiB data), the embedded GPU firmware (151 KiB of constants, ASTON_GPU_FIRMWARE=1 restores it) and the sparse IOUserServer dispatch table (160 KiB of constants). An offline run of XnuPrelink's Layout with those sizes leaves 864, 93 and 16 KiB.", "CI 42832522940's native kernel needed 1904 KiB of __DATA: BootLog's weak WiFi rings (native_wifi_text, _note, _pmic, _dump) still got zero defaults of their declared sizes (72 KiB) from the source storage build. package/WifiAbsent.c defines them with one element; a ld64.lld check shows the strong definitions drop the weak ones. Recomputed with section alignments, __DATA is 1840 KiB of 1872.", "Prelink of that kernel against the iPhone17,2 kernelcache, run offline with emit_prelink.py: without reviewed pins 206 kext calls bind to the unmapped-call stub and 30 kext pointers stay unmapped. With UniXNU-ishtar's ported iPad17,3 pins, 23 and 25 remain. scripts/derive-fileset-pins.py adds 11 function and 9 data pins (e.g. task_is_privileged, csm_resolve_os_entitlements_from_proc, IOService::Start_Invoke, OSObject::metaClass, gIOParentMatchKey). It reads each unmapped target's kext slots at the same place in the iPad17,3 collection and takes the iPad pairing. With scripts/fileset-24A446-d94ap-symbols.json, 10 stubbed calls and 2 unmapped pointers remain. Each of those is unpaired on iPad17,3 too, where the b5bb234 build left 19 and 2 and booted.", "iOS boot 7: Settings blocked at launch in SCNetworkInterfaceCopyAll, waiting in SCDynamicStoreNotifyWait for Plugin:InterfaceNamer. The kernel has no IONetworkingFamily, so configd's InterfaceNamer published only at its 300 s WaitStackTimeout (configd started at 55 s). [payload.runtime] overlay_tool (unixnu-patches/0003) writes the plugin's Info.plist with 5 s and 10 s timeouts into the GPU addon, and aston-interface-namer-overlay.patch mounts it over InterfaceNamer.bundle; BootLog's A row reports ifnamer=stage/status.", "fairplayd.H2, the iPhone17,2 name of fairplayd.A2, relaunched every 10 s and blocked Freeform on com.apple.fairplayd.versioned; sheng-lite now disables it next to the A2 label."]
 completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
 limits = ["Windows host checks do not compile the arm64e kernel. The pinned macOS/Xcode build and phone boot are pending."]
-next_action = ["Build the kernel and payload on macOS, then pack with the matching aston firmware."]
+next_action = ["Check the encrypted image against the kernel, menu and Data digests before testing the updated camera driver."]
+
+[[area.evidence]]
+kind = "source"
+reference = ".github/workflows/package.yml"
+result = "The encrypted artifact carries the kernel, image and both metadata files. The 8b71cf9 device report identifies the tested payload after the five-second boot menu rewrite."
 
 [[area.evidence]]
 kind = "source"
@@ -713,6 +737,11 @@ next_action = ["Read [data mount capacity], [data] and sheng-exit records after 
 kind = "source"
 reference = "scripts/read-sheng-log.py"
 result = "Implementation and configuration described in this section"
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-aston-camera-host.py"
+result = "The mock MMIO test checks complete CCI command words, byte order, reset and transfer failures, RAW10 test pattern programming and status structure size."
 
 [[area.evidence]]
 kind = "source"

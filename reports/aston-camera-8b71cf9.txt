@@ -1,0 +1,13 @@
+OnePlus Ace 3 PJE110, iOS 27.0.1 (24A446), 2026-12-12
+Revision 8b71cf9a76a42e0de77af5d8e28e03f66b3af432
+Payload SHA-256 eaa4fa9a8ade8211d8728febce48cc046e34ff8caebef9e865410e28d9770acc
+
+USB diagnostics and the matching SHLOG001 record
+[aston-camera] st=5 id=890 tries=1 titan=22f801/4070000 ta=f822f800 ahb=80000003>80000003 xo=1>1 mclk=1 rpmh=f3155ef mm=0 cci=10070000 axi=80018001 pll0=1 ncci=0 smmu=1 phy=40010000 tpg=1/ffe/2327f05a svc=1 cleanup=1
+
+USB viewfinder service
+GET /api/camera/status opened the service. The IMX890 table was accepted with
+775 initialization and 133 preview settings. TPG13 reported 127, 260 and 392
+frames at successive polls and 398 on stop. The three JPEGs contained noise.
+The IMX890 start failed at power_on. The next status reported last_err=-8
+and stream_active=0. The 398 completions belonged to the previous TPG stream.
