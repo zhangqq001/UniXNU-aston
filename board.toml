@@ -59,6 +59,9 @@ archives = [
   "build-fileset-release-reference.py --tree . --lto",
 ]
 
+[kernel.embedded_components]
+SoftwareAES = "build-gop-legacy-display-27.py"
+
 [kernel.prelink]
 # The profile's roots plus the USB device and host stacks (the reference board's list; the SoC's USB controller is the same).
 # The iPhone17,2 fileset has no com.apple.iokit.IOHIDEventDriver bundle (the class ships in IOHIDFamily).
