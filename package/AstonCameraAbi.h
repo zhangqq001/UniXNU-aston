@@ -78,7 +78,7 @@ typedef struct {
     uint32_t height;
     uint32_t stride;
     uint32_t frame_bytes;
-    uint32_t reserved;
+    uint32_t frame_hash;  // FNV-1a sample of the most recent DMA buffer
 } AstonCamStatus;
 
 #ifdef __cplusplus

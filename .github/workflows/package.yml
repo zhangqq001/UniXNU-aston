@@ -23,6 +23,9 @@ on:
       data_seed_sha256:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
+      artifact_cert:
+        description: "Optional base64 DER public certificate for CMS-encrypted images. Skips the separate seed upload."
+        type: string
 
 permissions:
   contents: read
@@ -201,6 +204,7 @@ jobs:
           PY
       - name: host checks
         run: |
+          python3 UniXNU-aston/scripts/check-aston-camera-host.py
           python3 UniXNU-aston/scripts/check-aston-gauge-host.py
           python3 UniXNU-aston/scripts/check-boot-watchdog-policy.py
           python3 UniXNU-aston/scripts/check-gpu-power-host.py
@@ -305,7 +309,7 @@ jobs:
             ${{ env.WORK }}/tree/build/adreno-metal-bridge
           key: aston-ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
       - name: installation seed backup
-        if: always() && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
+        if: always() && inputs.artifact_cert == '' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
         uses: actions/upload-artifact@v4
         with:
           name: installation-seed
@@ -337,7 +341,29 @@ jobs:
             ${{ env.WORK }}/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
             ${{ env.WORK }}/kernel/.prelink-*/*.json
+      - name: encrypt images for the supplied certificate
+        if: inputs.artifact_cert != ''
+        shell: bash
+        env:
+          CERT_DER_B64: ${{ inputs.artifact_cert }}
+        run: |
+          set -euo pipefail
+          ssl="$(brew --prefix openssl@3)/bin/openssl"
+          cert="$RUNNER_TEMP/recipient.pem"
+          printf '%s' "$CERT_DER_B64" | "$ssl" base64 -d -A | "$ssl" x509 -inform DER -out "$cert"
+          cd "$WORK"
+          tar -czf - kernel/kernel.macho payload/payload.img payload/payload.json payload/payload.img.menu.json |
+            "$ssl" cms -encrypt -binary -stream -aes-256-cbc -outform DER -out aston-ios27.tar.gz.cms "$cert"
+      - name: encrypted images
+        if: inputs.artifact_cert != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: aston-ios27-encrypted
+          retention-days: 1
+          if-no-files-found: error
+          path: ${{ env.WORK }}/aston-ios27.tar.gz.cms
       - name: images
+        if: inputs.artifact_cert == ''
         uses: actions/upload-artifact@v4
         with:
           name: aston-ios27

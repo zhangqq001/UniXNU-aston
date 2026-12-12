@@ -99,7 +99,7 @@ constexpr uint32_t kVfeWm0DropPer = 0x438, kVfeWm0DropPat = 0x43c;
 constexpr uint32_t kVfeWm0PrefetchCfg = 0x460, kVfeWm0PrefetchMax = 0x464;
 
 // TPG13 (0x0acf6000)
-constexpr uint32_t kTpgHwVer = 0x000, kTpgCtrl = 0x064, kTpgVc0Cfg0 = 0x068, kTpgVc0Lfsr = 0x06c;
+constexpr uint32_t kTpgCtrl = 0x064, kTpgVc0Cfg0 = 0x068, kTpgVc0Lfsr = 0x06c;
 constexpr uint32_t kTpgVc0Hbi = 0x070, kTpgVc0Vbi = 0x074, kTpgVc0Bars = 0x078;
 constexpr uint32_t kTpgVc0Dt0Cfg0 = 0x07c, kTpgVc0Dt0Cfg1 = 0x080, kTpgVc0Dt0Cfg2 = 0x084, kTpgClear = 0x1f4;
 
@@ -820,7 +820,12 @@ struct SensorPower {
 };
 
 struct HardwareCci {
+    // OnePlus SM8550 cam_cci_dev.h: the opcode occupies the low nibble.
+    enum Command : uint32_t {
+        SetParam = 1, Lock = 6, Unlock = 7, Report = 8, Write = 9, Read = 10, WriteNoStop = 11
+    };
     Mmio io;
+    uint32_t lastIrq = 0;
 
     void ack(uint32_t status) {
         io.write(kCciIrqClear0, status);
@@ -855,7 +860,7 @@ struct HardwareCci {
         io.write(kCciIrqMask0, kCciIrqEnableMask);
         ack(0xffffffffu);
         io.write(kCciResetCmd, kCciResetAll);
-        if (waitStatus(kCciIrqResetDone) != 0) return false;
+        if (waitStatus(kCciIrqResetDone, &lastIrq) != 0) return false;
         // Fast mode (400 kHz) from PJE110 DTS at 37.5 MHz cci_0_clk_src
         io.write(kCciM0SclCtl, (0x26u << 16) | 0x38u);
         io.write(kCciM0SdaCtl0, (0x28u << 16) | 0x28u);
@@ -875,28 +880,32 @@ struct HardwareCci {
     int run(uint32_t wanted) {
         io.write(kCciM0Q0ExecWords, io.read(kCciM0Q0CurWords));
         io.write(kCciQueueStart, 1u);
-        const int rc = waitStatus(wanted);
+        uint32_t seen = 0;
+        const int rc = waitStatus(wanted, &seen);
         if (rc) recover();
+        lastIrq = seen;
         return rc;
     }
 
     static uint32_t setParam(uint8_t addr7) {
-        return 0u | (static_cast<uint32_t>(addr7 & 0x7fu) << 4) | (3u << 16);
+        return SetParam | (static_cast<uint32_t>(addr7 & 0x7fu) << 4) | (3u << 16);
     }
 
     int read16(uint8_t addr7, uint16_t reg, uint16_t &valOut) {
         if (!io.base) return -5;
         if (io.read(kCciM0Q0CurWords) != 0) return -16;
         io.write(kCciM0Q0LoadData, setParam(addr7));
-        io.write(kCciM0Q0LoadData, 5u);  // LOCK
-        io.write(kCciM0Q0LoadData, 3u | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8)
-                 | (static_cast<uint32_t>(reg & 0xffu) << 16));  // WRITE_NO_STOP 2 bytes
-        io.write(kCciM0Q0LoadData, 4u | (2u << 4));  // READ 2 bytes
-        io.write(kCciM0Q0LoadData, 6u);  // UNLOCK
+        io.write(kCciM0Q0LoadData, Lock);
+        io.write(kCciM0Q0LoadData, WriteNoStop | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8)
+                 | (static_cast<uint32_t>(reg & 0xffu) << 16));
+        io.write(kCciM0Q0LoadData, Read | (2u << 4));
+        io.write(kCciM0Q0LoadData, Unlock);
         const int rc = run(kCciIrqRdDone);
         if (rc) return rc;
         if ((io.read(kCciM0ReadBufLvl) & 0xffu) != 1u) {
+            const uint32_t seen = lastIrq;
             recover();
+            lastIrq = seen;
             return -5;
         }
         const uint32_t word = io.read(kCciM0ReadData);
@@ -904,25 +913,36 @@ struct HardwareCci {
         return 0;
     }
 
+    int identify(uint32_t &version, uint16_t &chip) {
+        lastIrq = 0;
+        chip = 0;
+        if (!init(version)) return -110;
+        const int rc = read16(kImx890, kChipIdRegister, chip);
+        if (rc) return rc;
+        return chip == kExpectedChipId ? 0 : -8;
+    }
+
     int writeReg(uint8_t addr7, uint16_t reg, uint16_t val, uint8_t valueBytes) {
         if (!io.base) return -5;
         if (valueBytes != 1 && valueBytes != 2) return -22;
         if (io.read(kCciM0Q0CurWords) != 0) return -16;
         io.write(kCciM0Q0LoadData, setParam(addr7));
+        io.write(kCciM0Q0LoadData, Lock);
         const uint32_t len = static_cast<uint32_t>(2 + valueBytes);
         if (valueBytes == 1) {
-            io.write(kCciM0Q0LoadData, 2u | (len << 4)
+            io.write(kCciM0Q0LoadData, Write | (len << 4)
                      | (static_cast<uint32_t>(reg >> 8) << 8)
                      | (static_cast<uint32_t>(reg & 0xffu) << 16)
                      | (static_cast<uint32_t>(val & 0xffu) << 24));
         } else {
-            io.write(kCciM0Q0LoadData, 2u | (len << 4)
+            io.write(kCciM0Q0LoadData, Write | (len << 4)
                      | (static_cast<uint32_t>(reg >> 8) << 8)
                      | (static_cast<uint32_t>(reg & 0xffu) << 16)
                      | (static_cast<uint32_t>((val >> 8) & 0xffu) << 24));
             io.write(kCciM0Q0LoadData, static_cast<uint32_t>(val & 0xffu));
         }
-        io.write(kCciM0Q0LoadData, 8u | (1u << 8));  // REPORT + IRQ
+        io.write(kCciM0Q0LoadData, Unlock);
+        io.write(kCciM0Q0LoadData, Report | (1u << 8));
         return run(kCciIrqReport);
     }
 };
@@ -1053,7 +1073,6 @@ struct CamssPipeline {
     }
 
     void startTpg13(uint32_t width, uint32_t height, uint32_t dt) {
-        const uint32_t ver = tpg.read(kTpgHwVer);
         tpg.write(kTpgCtrl, 0u);
         tpg.write(kTpgClear, 1u);
         tpg.write(kTpgVc0Cfg0, 0u);  // 1 active DT, continuous
@@ -1062,16 +1081,11 @@ struct CamssPipeline {
         const uint32_t vbi = (height * 10u) / 100u;
         tpg.write(kTpgVc0Hbi, hbi);
         tpg.write(kTpgVc0Vbi, vbi);
-        tpg.write(kTpgVc0Bars, 0xau << 8);
+        tpg.write(kTpgVc0Bars, 0u);  // stationary Bayer bars
         tpg.write(kTpgVc0Dt0Cfg0, ((width & 0xffffu) << 16) | (height & 0xffffu));
         tpg.write(kTpgVc0Dt0Cfg1, dt & 0x3fu);
-        const uint32_t mode = 4u;    // TPG_PAYLOAD_MODE_COLOR_BARS (5 - 1)
-        const uint32_t enc = 2u;     // ENCODE_FORMAT_UNCOMPRESSED_10_BIT
-        if (ver >= 0x20010000u) {
-            tpg.write(kTpgVc0Dt0Cfg2, mode | (0xbeu << 4) | (enc << 28));
-        } else {
-            tpg.write(kTpgVc0Dt0Cfg2, mode | (0xbeu << 4) | (enc << 20));
-        }
+        // PJE110 FDT: qcom,cam-tpg1031. RAW10 is 2 at bit 28. Mode 4 generates random pixels.
+        tpg.write(kTpgVc0Dt0Cfg2, (2u << 28) | 8u);
         tpg.write(kTpgCtrl, 1u | (3u << 4));  // TEST_EN | 4 lanes
     }
 
@@ -1143,6 +1157,8 @@ struct RuntimeEngine {
     uint64_t latestTimestampNs = 0;
     uint32_t csidIrqLast = 0, lastErr = 0;
     uint32_t bootCciId = 0, bootCciVer = 0, bootCsiphyVer = 0;
+    int bootCciResult = -19;
+    uint32_t bootCciIrq = 0;
     uint32_t bootTpgFrames = 0, bootTpgNonZero = 0, bootTpgHash = 0;
     bool bootPll0Ok = false, bootSmmuOk = false;
 
@@ -1205,6 +1221,7 @@ struct RuntimeEngine {
         out->height = height;
         out->stride = stride;
         out->frame_bytes = frameBytes;
+        out->frame_hash = latestHash;
     }
 };
 
@@ -1291,15 +1308,15 @@ int identifyAndSelfTest() {
             gEngine.power.cciScl.cciFunction();
             IODelay(10);
             uint32_t cciVer = 0;
-            if (gEngine.cci.init(cciVer)) {
+            uint16_t nId = 0;
+            gEngine.bootCciResult = gEngine.cci.identify(cciVer, nId);
+            gEngine.bootCciIrq = gEngine.cci.lastIrq;
+            if (gEngine.bootCciResult != -110) {
                 aston_camera_probe_stats[14] = static_cast<int32_t>(cciVer);
                 gEngine.bootCciVer = cciVer;
                 SensorPower::setRpmhFlag(1u << 27);
-                uint16_t nId = 0;
-                if (gEngine.cci.read16(kImx890, kChipIdRegister, nId) == 0) {
-                    gEngine.bootCciId = nId;
-                    aston_camera_probe_stats[17] = static_cast<int32_t>(nId);
-                }
+                gEngine.bootCciId = nId;
+                aston_camera_probe_stats[17] = static_cast<int32_t>(nId);
             }
         }
 
@@ -1374,6 +1391,8 @@ void publishResult() {
         report->setProperty("AxiClks", static_cast<uint32_t>(aston_camera_probe_stats[15]), 32);
         report->setProperty("Pll0Ok", static_cast<uint32_t>(aston_camera_probe_stats[16]), 32);
         report->setProperty("NativeCciId", static_cast<uint32_t>(aston_camera_probe_stats[17]), 32);
+        report->setProperty("CciResult", static_cast<uint32_t>(gEngine.bootCciResult), 32);
+        report->setProperty("CciIrq", gEngine.bootCciIrq, 32);
         report->setProperty("SmmuOk", static_cast<uint32_t>(aston_camera_probe_stats[18]), 32);
         report->setProperty("Csiphy2Ver", static_cast<uint32_t>(aston_camera_probe_stats[19]), 32);
         report->setProperty("TpgFrames", static_cast<uint32_t>(aston_camera_probe_stats[20]), 32);
@@ -1465,9 +1484,7 @@ extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
                 IODelay(10);
                 uint32_t ver = 0;
                 uint16_t id = 0;
-                if (!gEngine.cci.init(ver) || gEngine.cci.read16(kImx890, kChipIdRegister, id) != 0 || id != kExpectedChipId) {
-                    rc = -8;
-                }
+                rc = gEngine.cci.identify(ver, id);
             }
         }
     }
@@ -1620,7 +1637,7 @@ extern "C" int aston_camera_grab_frame(uint32_t timeout_ms, AstonCamFrameInfo *o
             if (wr == THREAD_TIMED_OUT) break;
         }
     }
-    if (gEngine.latestSeq == 0) {
+    if (gEngine.latestSeq == targetSeq || !gEngine.streaming) {
         IOLockUnlock(gEngine.lock);
         return -60;
     }

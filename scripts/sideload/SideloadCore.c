@@ -131,6 +131,8 @@ int sideload_parse_http_header(const char *buf, size_t len, SideloadHttpHeader *
     }
 
     const char *cur = (line_end < hdr_end) ? line_end + 1 : hdr_end;
+    const bool camera = strncmp(out->path, "/api/camera/", 12) == 0;
+    bool localHost = false;
     while (cur < hdr_end) {
         const char *nl = memchr(cur, '\n', (size_t)(hdr_end - cur));
         const char *lend = nl ? nl : hdr_end;
@@ -139,7 +141,15 @@ int sideload_parse_http_header(const char *buf, size_t len, SideloadHttpHeader *
         if (colon) {
             size_t klen = (size_t)(colon - cur);
             const char *val = sl_skip_ows(colon + 1, cr);
-            if (klen == 14 && sl_strncaseeq(cur, "Content-Length", 14)) {
+            if (camera && klen == 4 && sl_strncaseeq(cur, "Host", 4)) {
+                const char host[] = "127.0.0.1:8787";
+                if (localHost || (size_t)(cr - val) != sizeof(host) - 1 ||
+                    memcmp(val, host, sizeof(host) - 1)) return -1;
+                localHost = true;
+            } else if (camera && klen == 6 && sl_strncaseeq(cur, "Origin", 6)) {
+                const char origin[] = "http://127.0.0.1:8787";
+                if ((size_t)(cr - val) != sizeof(origin) - 1 || memcmp(val, origin, sizeof(origin) - 1)) return -1;
+            } else if (klen == 14 && sl_strncaseeq(cur, "Content-Length", 14)) {
                 char numbuf[32];
                 sl_copy_trimmed(val, cr, numbuf, sizeof(numbuf));
                 if (numbuf[0] == '\0') return -1;
@@ -166,6 +176,7 @@ int sideload_parse_http_header(const char *buf, size_t len, SideloadHttpHeader *
         cur = nl + 1;
     }
 
+    if (camera && !localHost) return -1;
     return 1;
 }
 

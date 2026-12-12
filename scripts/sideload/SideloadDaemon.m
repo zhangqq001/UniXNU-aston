@@ -658,7 +658,7 @@ static NSDictionary *sl_read_camera_probe(void) {
         @"CameraXoBefore", @"CameraXoAfter",
         @"Mclk2Branch", @"RpmhVotes", @"Mm0Mm1Before",
         @"CciHwVersion", @"AxiClks", @"CleanupComplete",
-        @"Pll0Ok", @"NativeCciId", @"SmmuOk", @"Csiphy2Ver",
+        @"Pll0Ok", @"NativeCciId", @"CciResult", @"CciIrq", @"SmmuOk", @"Csiphy2Ver",
         @"TpgFrames", @"TpgNonZero", @"TpgHash", @"ServiceState",
     ];
     for (NSString *k in keys) {
@@ -805,7 +805,8 @@ static NSDictionary *sl_cam_status_dict(const AstonCamStatus *st) {
         @"stream_active": @(st->stream_active),
         @"stream_mode": @(st->stream_mode),
         @"frames_captured": @(st->frames_captured),
-        @"last_err": @(st->last_err),
+        @"last_err": @((int32_t)st->last_err),
+        @"frame_hash": @(st->frame_hash),
         @"csid_irq_last": @(st->csid_irq_last),
         @"width": @(st->width),
         @"height": @(st->height),
@@ -977,6 +978,17 @@ static void sl_handle_client(int fd) {
         sl_send_json_obj(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"malformed HTTP header"});
         close(fd);
         return;
+    }
+
+    if (strncmp(hdr.path, "/api/camera/", 12) == 0) {
+        struct sockaddr_in peer = {0};
+        socklen_t length = sizeof(peer);
+        if (getpeername(fd, (struct sockaddr *)&peer, &length) != 0 ||
+            peer.sin_family != AF_INET || ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK) {
+            sl_send_json_obj(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"Use the on-device camera UI"});
+            close(fd);
+            return;
+        }
     }
 
     if (strcmp(hdr.method, "OPTIONS") == 0) {
@@ -1222,6 +1234,7 @@ static void sl_handle_client(int fd) {
             uint64_t modeArg = camMode;
             rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_POWER_ON, &modeArg, 1, NULL, 0, NULL, NULL, &st, &outSz);
             if (rc != 0) {
+                (void)sl_cam_get_status_locked(&st);
                 res = @{@"ok": @NO, @"step": @"power_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                 return;
             }
@@ -1229,12 +1242,16 @@ static void sl_handle_client(int fd) {
                 NSDictionary *writes = tbl[@"writes"];
                 rc = sl_cam_send_writes_locked(writes[@"initialize"]);
                 if (rc != 0) {
-                    res = @{@"ok": @NO, @"step": @"initialize", @"rc": @(rc)};
+                    (void)sl_cam_get_status_locked(&st);
+                    sl_cam_close_locked();
+                    res = @{@"ok": @NO, @"step": @"initialize", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                     return;
                 }
                 rc = sl_cam_send_writes_locked(writes[@"preview_mode"]);
                 if (rc != 0) {
-                    res = @{@"ok": @NO, @"step": @"preview_mode", @"rc": @(rc)};
+                    (void)sl_cam_get_status_locked(&st);
+                    sl_cam_close_locked();
+                    res = @{@"ok": @NO, @"step": @"preview_mode", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                     return;
                 }
             }
@@ -1261,17 +1278,22 @@ static void sl_handle_client(int fd) {
             outSz = sizeof(st);
             rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_START_STREAM, NULL, 0, &req, sizeof(req), NULL, NULL, &st, &outSz);
             if (rc != 0) {
+                (void)sl_cam_get_status_locked(&st);
+                sl_cam_close_locked();
                 res = @{@"ok": @NO, @"step": @"start_stream", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                 return;
             }
             rc = sl_cam_map_locked();
             if (rc != 0) {
+                sl_cam_close_locked();
                 res = @{@"ok": @NO, @"step": @"map", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                 return;
             }
             if (camMode == ASTON_CAM_MODE_IMX890) {
                 rc = sl_cam_send_writes_locked(tbl[@"writes"][@"stream_on"]);
                 if (rc != 0) {
+                    (void)sl_cam_get_status_locked(&st);
+                    sl_cam_close_locked();
                     res = @{@"ok": @NO, @"step": @"stream_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
                     return;
                 }
