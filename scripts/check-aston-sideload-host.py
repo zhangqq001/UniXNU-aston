@@ -86,6 +86,8 @@ static void test_http_and_validation(void) {
     assert(strstr(sideload_index_html(), "id=\"cameraLine\"") != NULL);
     assert(strstr(sideload_index_html(), "id=\"camPreview\"") != NULL);
     assert(strstr(sideload_index_html(), "/api/camera/frame.jpg") != NULL);
+    assert(strstr(sideload_index_html(), "camStart('imx355')") != NULL);
+    assert(strstr(sideload_index_html(), "camStart('s5k3p9')") != NULL);
     const char *local = "POST /api/camera/start?mode=tpg HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: http://127.0.0.1:8787\r\n\r\n";
     const char *usb = "GET /api/camera/status HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n";
     const char *other = "GET /api/camera/frame.jpg HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://example.com\r\n\r\n";
@@ -274,6 +276,9 @@ def main():
             '"ProcessType": "Interactive"',
             '"com.apple.private.memorystatus": True',
             "UniXNUSideload.ipa",
+            "CMIOExtensionBundleIdentifier",
+            "CMIOExtensionMachServiceName",
+            "AstonCameraProvider.m",
             "SideloadApp.m",
             "CoreGraphics",
             "QuartzCore",

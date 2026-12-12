@@ -14,15 +14,16 @@ from pathlib import Path
 
 MODULES = {
     "5b3ea9a09e6ab5b95bb2b54c5c0a3d397dec6799c6471f4da6a60ea4b56ea591":
-        ("imx890", 0x1A, 0x0016, 0x0890, 4096, 3072),
+        ("imx890", 0x1A, 0x0016, 0x0890, 4096, 3072, 1, 3, 46),
     "7886c85446cbf86eabfebbc6bcfba318d353ccd4a506acf54fa2425ea1a75768":
-        ("s5k3p9", 0x10, 0x0000, 0x3109, 2304, 1728),
+        ("s5k3p9", 0x10, 0x0000, 0x3109, 2304, 1728, 1, 4, 28),
+    "10491acc73ca8366615ea8cabcb57c00a000a0e3711247c8dee2440ba0e20c21":
+        ("imx355", 0x1A, 0x0016, 0x0355, 3264, 2448, 0, 4, 32),
 }
 SECTION = struct.Struct("<III")
 SYMBOL = struct.Struct("<I32s6I")
 REGISTER = struct.Struct("<10I")
 POWER = struct.Struct("<III")
-MODE_INDEX = 1
 
 
 def require(condition, message):
@@ -37,7 +38,7 @@ def words(data):
 def decode(blob):
     digest = hashlib.sha256(blob).hexdigest()
     require(digest in MODULES, f"Unrecognized Aston camera module SHA-256 {digest}")
-    sensor, address, chip_register, chip_id, width, height = MODULES[digest]
+    sensor, address, chip_register, chip_id, width, height, mode_index, lanes, settle = MODULES[digest]
     table_at, section_count = struct.unpack_from("<II", blob, 0xA0)
     sections = dict(
         (kind, (offset, length))
@@ -83,8 +84,10 @@ def decode(blob):
     mode_count, modes_ref = modes[-2:]
     mode_words = words(symbol(modes_ref, "resolutionData"))
     mode_size, extra = divmod(len(mode_words), mode_count)
-    require(not extra and mode_count > MODE_INDEX, "Preview mode missing")
-    preview = mode_words[MODE_INDEX * mode_size:(MODE_INDEX + 1) * mode_size]
+    require(not extra and mode_count > mode_index, "Preview mode missing")
+    preview = mode_words[mode_index * mode_size:(mode_index + 1) * mode_size]
+    require((preview[23], preview[26], preview[27]) == (lanes, settle, int(lanes == 3)),
+            "CSI lane count, settle count or PHY type differs from the observed mode")
     streams = words(symbol(preview[0x24 // 4], "streamConfiguration"))
     require((streams[2], streams[5], streams[6], streams[7]) == (0x2B, width, height, 10),
             "Expected the observed RAW10 preview format")
@@ -115,7 +118,7 @@ def decode(blob):
         "power_field_order": ["setting_kind", "value", "delay_ms"],
         "power_up": power_up,
         "power_down": power_down,
-        "preview": {"mode_index": MODE_INDEX, "width": width, "height": height, "format": "RAW10"},
+        "preview": {"mode_index": mode_index, "width": width, "height": height, "format": "RAW10"},
         "writes": writes,
     }
 

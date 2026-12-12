@@ -119,6 +119,38 @@ sideload_job = {
 }
 (out / "daemons/org.unixnu.sideloadd.plist").write_bytes(plistlib.dumps(sideload_job))
 
+# Register our own CMIO provider, leaving the stock Camera app and system jobs intact.
+camera_id = "org.unixnu.camera"
+camera_bin = out / "bin/unixnu-camera"
+camera_info = out / "camera-info.plist"
+camera_info.write_bytes(plistlib.dumps({
+    "CFBundleIdentifier": camera_id, "CFBundleExecutable": camera_bin.name,
+    "CFBundleName": "Aston Camera", "CFBundleVersion": "1",
+    "CMIOExtension": {"CMIOExtensionMachServiceName": camera_id},
+}))
+subprocess.run([
+    "xcrun", "clang", *sideload_flags, "-framework", "AVFoundation",
+    "-framework", "CoreMedia", "-framework", "CoreVideo",
+    "-Wl,-sectcreate,__TEXT,__info_plist," + str(camera_info),
+    str(sideload_src / "AstonCameraProvider.m"), "-o", str(camera_bin),
+], check=True)
+camera_bin.chmod(0o755)
+subprocess.run([
+    "codesign", "--force", "--sign", "-", "--timestamp=none",
+    "--digest-algorithm", "sha256", "--identifier", camera_id,
+    "--entitlements", entitlements, camera_bin,
+], check=True)
+subprocess.run(["codesign", "--verify", "--strict", camera_bin], check=True)
+camera_job = {
+    "Label": camera_id, "ProgramArguments": ["/usr/libexec/" + camera_bin.name],
+    "UserName": "root", "ProcessType": "Interactive", "ThrottleInterval": 60,
+    "RunAtLoad": True, "MachServices": {camera_id: True},
+    "LaunchEvents": {"com.apple.cmio.registerassistantservice.system-extensions.matching": {
+        camera_id + ".extension.discovery": {"CMIOExtensionBundleIdentifier": camera_id}
+    }},
+}
+(out / "daemons" / (camera_id + ".plist")).write_bytes(plistlib.dumps(camera_job))
+
 def make_sideload_icon_png(size: int) -> bytes:
     def chunk(tag: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)

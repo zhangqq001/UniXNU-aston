@@ -5,6 +5,12 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 s=(root/'package/BootWatchdogPolicy.c').read_text();body=s[s.index('static const char policy'):]
 prefix=r'''
+#ifdef __linux__
+#define _DEFAULT_SOURCE
+#include <sys/types.h>
+typedef unsigned long user_addr_t;
+typedef ssize_t user_ssize_t;
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -69,10 +75,11 @@ int main(void){
  /* sheng-lite=1 adds the built-in jobs, with or without other options. */
  reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.aonsensed</key><true/>")&&strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.sosd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spaceattributiond</key><true/>")&&strstr((char*)written_data,"<key>com.apple.coresymbolicationd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spindump</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
  reset();lite_arg=1;strcpy(jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
- /* Compare the complete sch3 and sch4 policy bytes, including the default camera job. */
- reset();lite_arg=1;strcpy(jobs,"com.apple.cameracaptured");assert(!run());
+ /* Compare the complete sch3 and sch4 policy bytes, with the default audio override. */
+ reset();lite_arg=1;strcpy(jobs,"com.apple.audiomxd");assert(!run());
+ assert(!strstr((char*)written_data,"com.apple.cameracaptured"));
  char baseline[sizeof(written_data)];memcpy(baseline,written_data,written_size);baseline[written_size]=0;
- reset();lite_arg=2;strcpy(jobs,"com.apple.cameracaptured");assert(!run());
+ reset();lite_arg=2;strcpy(jobs,"com.apple.audiomxd");assert(!run());
  const char *extra="<key>com.apple.iconservices.iconservicesagent</key><true/>";
  char *key=strstr((char*)written_data,extra);assert(key);
  memmove(key,key+strlen(extra),strlen(key+strlen(extra))+1);

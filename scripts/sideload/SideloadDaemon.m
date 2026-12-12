@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #import <CoreFoundation/CoreFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -21,6 +22,7 @@
 
 #include "SideloadCore.h"
 #include "AstonCameraAbi.h"
+#include "AstonCameraPipe.h"
 
 extern char **environ;
 
@@ -681,7 +683,48 @@ static uint32_t gCamConn = 0;
 static uint64_t gCamMapAddr[2] = {0, 0};
 static uint64_t gCamMapSize[2] = {0, 0};
 static uint32_t gCamModeActive = ASTON_CAM_MODE_TPG;
-static NSDictionary *gCamTable = nil;
+static NSDictionary *gCamTables[ASTON_CAM_MODE_COUNT];
+
+static NSString *sl_cam_name(uint32_t mode) {
+    switch (mode) {
+        case ASTON_CAM_MODE_TPG: return @"tpg";
+        case ASTON_CAM_MODE_IMX890: return @"imx890";
+        case ASTON_CAM_MODE_S5K3P9: return @"s5k3p9";
+        case ASTON_CAM_MODE_IMX355: return @"imx355";
+        default: return nil;
+    }
+}
+
+static uint32_t sl_cam_mode(NSString *name) {
+    for (uint32_t i = 0; i < ASTON_CAM_MODE_COUNT; ++i)
+        if ([sl_cam_name(i) isEqual:name]) return i;
+    return ASTON_CAM_MODE_COUNT;
+}
+
+static NSString *sl_cam_path(uint32_t mode) {
+    if (mode == ASTON_CAM_MODE_IMX890) return kCamTablePath;
+    return [kCamDir stringByAppendingPathComponent:[sl_cam_name(mode) stringByAppendingString:@"-preview.json"]];
+}
+
+// Only accept the exact decoded PJE110 table. A mislabeled JSON file can
+// otherwise program a different RAW geometry than the VFE buffer layout.
+static BOOL sl_cam_matches(NSData *data, uint32_t mode) {
+    static const char *const digests[] = {
+        NULL,
+        "4fc07af97494dea565c4d5b861b9ada972ee5c3dacd92c1ffce30a61e2ebb45c",
+        "fd925856d2ad74d4c2d9c3eee670c9cfc1029e39e7990db44db448b6a47dfd16",
+        "34b647d782ea40c6fa990f9a21fb44a520bd7e7c5ee4b02984644b1a0d2a0d59",
+    };
+    if (mode == 0 || mode >= ASTON_CAM_MODE_COUNT || !data.length || data.length > (1u << 20)) return NO;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        if (digests[mode][2*i] != hex[digest[i] >> 4] ||
+            digests[mode][2*i+1] != hex[digest[i] & 15]) return NO;
+    }
+    return YES;
+}
 
 static void sl_cam_unmap_locked(void) {
     const SlIoKit *ik = sl_iokit();
@@ -701,6 +744,7 @@ static void sl_cam_close_locked(void) {
         (void)ik->serviceClose(gCamConn);
     }
     gCamConn = 0;
+    gCamModeActive = ASTON_CAM_MODE_TPG;
 }
 
 static int32_t sl_cam_ensure_open_locked(void) {
@@ -744,22 +788,14 @@ static int32_t sl_cam_map_locked(void) {
     return 0;
 }
 
-static NSDictionary *sl_cam_load_table_locked(void) {
-    if (gCamTable) return gCamTable;
-    NSData *data = [NSData dataWithContentsOfFile:kCamTablePath];
-    if (!data) return nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
-    NSDictionary *writes = obj[@"writes"];
-    if (![writes isKindOfClass:[NSDictionary class]]) return nil;
-    if (![writes[@"initialize"] isKindOfClass:[NSArray class]] ||
-        ![writes[@"preview_mode"] isKindOfClass:[NSArray class]] ||
-        ![writes[@"stream_on"] isKindOfClass:[NSArray class]] ||
-        ![writes[@"stream_off"] isKindOfClass:[NSArray class]]) {
-        return nil;
+static NSDictionary *sl_cam_load_table_locked(uint32_t mode) {
+    if (!mode || mode >= ASTON_CAM_MODE_COUNT) return nil;
+    if (!gCamTables[mode]) {
+        NSData *data = [NSData dataWithContentsOfFile:sl_cam_path(mode)];
+        if (!sl_cam_matches(data, mode)) return nil;
+        gCamTables[mode] = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
     }
-    gCamTable = obj;
-    return gCamTable;
+    return gCamTables[mode];
 }
 
 static int32_t sl_cam_send_writes_locked(NSArray *items) {
@@ -843,7 +879,7 @@ static inline uint16_t sl_raw10_px(const uint8_t *row, uint32_t x) {
     return (uint16_t)(((uint16_t)row[grp + sub] << 2) | lsb);
 }
 
-static NSData *sl_encode_raw10_jpeg(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t bayerOrder) {
+static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t bayerOrder, BOOL bgra) {
     if (!raw || w < 8 || h < 8 || stride < (w * 5u) / 4u) return nil;
     // Fast 4x4 Bayer quad binning for >= 1920px, or 2x2 binning for smaller frames (TPG)
     uint32_t step = (w >= 1920u) ? 4u : 2u;
@@ -911,12 +947,13 @@ static NSData *sl_encode_raw10_jpeg(const uint8_t *raw, uint32_t w, uint32_t h, 
         if (r > 1023) r = 1023;
         if (g > 1023) g = 1023;
         if (b > 1023) b = 1023;
-        rgba[i * 4u + 0] = lut[r];
+        rgba[i * 4u + (bgra ? 2 : 0)] = lut[r];
         rgba[i * 4u + 1] = lut[g];
-        rgba[i * 4u + 2] = lut[b];
+        rgba[i * 4u + (bgra ? 0 : 2)] = lut[b];
         rgba[i * 4u + 3] = 255u;
     }
     free(rgbTmp);
+    if (bgra) return [NSData dataWithBytesNoCopy:rgba length:rgbaLen freeWhenDone:YES];
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(rgba, outW, outH, 8, (size_t)outW * 4u, cs,
@@ -940,6 +977,181 @@ static NSData *sl_encode_raw10_jpeg(const uint8_t *raw, uint32_t w, uint32_t h, 
     }
     CGImageRelease(cgImg);
     return jpg;
+}
+
+// gOpQueue owns the single physical stream for the UI and the CMIO provider.
+static BOOL gNativeOwner;
+
+static NSDictionary *sl_cam_start_locked(uint32_t camMode) {
+    if (gNativeOwner || gCamMapAddr[0]) return @{@"ok": @NO, @"step": @"busy"};
+    NSString *modeStr = sl_cam_name(camMode);
+    const SlIoKit *ik = sl_iokit();
+    int32_t rc = sl_cam_ensure_open_locked();
+    if (rc != 0) {
+        return @{@"ok": @NO, @"step": @"open", @"rc": @(rc)};
+    }
+    NSDictionary *tbl = nil;
+    if (camMode != ASTON_CAM_MODE_TPG) {
+        tbl = sl_cam_load_table_locked(camMode);
+        if (!tbl) {
+            return @{@"ok": @NO, @"step": @"table", @"error": [modeStr stringByAppendingString:@"-preview.json missing or invalid"]};
+        }
+    }
+    AstonCamStatus st = {0};
+    size_t outSz = sizeof(st);
+    uint64_t modeArg = camMode;
+    rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_POWER_ON, &modeArg, 1, NULL, 0, NULL, NULL, &st, &outSz);
+    if (rc != 0) {
+        (void)sl_cam_get_status_locked(&st);
+        return @{@"ok": @NO, @"step": @"power_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+    }
+    if (camMode != ASTON_CAM_MODE_TPG) {
+        NSDictionary *writes = tbl[@"writes"];
+        rc = sl_cam_send_writes_locked(writes[@"initialize"]);
+        if (rc != 0) {
+            (void)sl_cam_get_status_locked(&st);
+            sl_cam_close_locked();
+            return @{@"ok": @NO, @"step": @"initialize", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+        }
+        rc = sl_cam_send_writes_locked(writes[@"preview_mode"]);
+        if (rc != 0) {
+            (void)sl_cam_get_status_locked(&st);
+            sl_cam_close_locked();
+            return @{@"ok": @NO, @"step": @"preview_mode", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+        }
+    }
+    AstonCamStartReq req = {0};
+    if (!aston_cam_layout(camMode, &req)) {
+        sl_cam_close_locked();
+        return @{@"ok": @NO, @"step": @"layout"};
+    }
+    outSz = sizeof(st);
+    rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_START_STREAM, NULL, 0, &req, sizeof(req), NULL, NULL, &st, &outSz);
+    if (rc != 0) {
+        (void)sl_cam_get_status_locked(&st);
+        sl_cam_close_locked();
+        return @{@"ok": @NO, @"step": @"start_stream", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+    }
+    rc = sl_cam_map_locked();
+    if (rc != 0) {
+        sl_cam_close_locked();
+        return @{@"ok": @NO, @"step": @"map", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+    }
+    if (camMode != ASTON_CAM_MODE_TPG) {
+        rc = sl_cam_send_writes_locked(tbl[@"writes"][@"stream_on"]);
+        if (rc != 0) {
+            (void)sl_cam_get_status_locked(&st);
+            sl_cam_close_locked();
+            return @{@"ok": @NO, @"step": @"stream_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
+        }
+    }
+    gCamModeActive = camMode;
+    return @{@"ok": @YES, @"mode": modeStr, @"status": sl_cam_status_dict(&st)};
+}
+
+static NSDictionary *sl_cam_stop_locked(void) {
+    const SlIoKit *ik = sl_iokit();
+    AstonCamStatus st = {0};
+    if (gCamConn && ik->ready) {
+        if (gCamModeActive != ASTON_CAM_MODE_TPG) {
+            NSDictionary *tbl = sl_cam_load_table_locked(gCamModeActive);
+            if (tbl) (void)sl_cam_send_writes_locked(tbl[@"writes"][@"stream_off"]);
+        }
+        size_t outSz = sizeof(st);
+        (void)ik->callMethod(gCamConn, ASTON_CAM_SEL_STOP_STREAM, NULL, 0, NULL, 0, NULL, NULL, &st, &outSz);
+    }
+    sl_cam_close_locked();
+    return @{@"ok": @YES, @"status": sl_cam_status_dict(&st)};
+}
+
+static NSData *sl_cam_frame_locked(uint32_t bayerOrder, BOOL bgra, AstonCamFrameInfo *fi, int32_t *errRc) {
+    const SlIoKit *ik = sl_iokit();
+    if (!gCamConn || !gCamMapAddr[0] || !gCamMapAddr[1] || !ik->ready) {
+        *errRc = -19;
+        return nil;
+    }
+    AstonCamStatus st = {0};
+    if (sl_cam_get_status_locked(&st) != 0 || !st.stream_active) {
+        *errRc = -19;
+        return nil;
+    }
+    uint64_t timeoutArg = 1200u;
+    size_t outSz = sizeof(*fi);
+    *errRc = ik->callMethod(gCamConn, ASTON_CAM_SEL_GRAB_FRAME, &timeoutArg, 1, NULL, 0, NULL, NULL, fi, &outSz);
+    if (*errRc != 0) return nil;
+    uint32_t idx = fi->buf_idx & 1u;
+    if (fi->bytes > gCamMapSize[idx]) {
+        *errRc = -28;
+        return nil;
+    }
+    NSData *jpg = sl_render_raw10((const uint8_t *)(uintptr_t)gCamMapAddr[idx], st.width, st.height, st.stride, bayerOrder, bgra);
+    if (!jpg) *errRc = -12;
+    return jpg;
+}
+
+// Root-only local socket. A connection owns one lens until EOF or timeout.
+// No image data is sent over the network on behalf of a system client.
+static void sl_cam_serve_provider(int fd) {
+    uint8_t mode = 0;
+    uid_t uid;
+    gid_t gid;
+    aston_pipe_timeout(fd);
+    if (getpeereid(fd, &uid, &gid) || uid != 0 || read(fd, &mode, 1) != 1 ||
+        mode == 0 || mode >= ASTON_CAM_MODE_COUNT) return;
+    __block BOOL started = NO;
+    dispatch_sync(gOpQueue, ^{
+        started = [sl_cam_start_locked(mode)[@"ok"] boolValue];
+        if (started) gNativeOwner = YES;
+    });
+    if (!started) return;
+    uint8_t cmd;
+    if (sl_write_all(fd, &mode, 1)) {
+        while (read(fd, &cmd, 1) == 1 && cmd == ASTON_FRAME_REQUEST) {
+            @autoreleasepool {
+                __block NSData *frame;
+                dispatch_sync(gOpQueue, ^{
+                    AstonCamFrameInfo fi = {0};
+                    int32_t rc = 0;
+                    frame = sl_cam_frame_locked(0, YES, &fi, &rc);
+                });
+                if (!frame.length || !sl_write_all(fd, frame.bytes, frame.length)) break;
+            }
+        }
+    }
+    dispatch_sync(gOpQueue, ^{
+        (void)sl_cam_stop_locked();
+        gNativeOwner = NO;
+    });
+}
+
+static void sl_cam_listen(void) {
+    struct sockaddr_un addr = aston_pipe_addr();
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) return;
+    unlink(addr.sun_path);
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        chmod(addr.sun_path, 0600) != 0 || listen(sock, 2) != 0) {
+        close(sock);
+        return;
+    }
+    dispatch_async(gNetQueue, ^{
+        for (;;) {
+            int fd = accept(sock, NULL, NULL);
+            if (fd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            @autoreleasepool { sl_cam_serve_provider(fd); }
+            close(fd);
+        }
+        close(sock);
+    });
+}
+
+static NSDictionary *sl_cam_report(NSString *path) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id obj = data.length && data.length < 4096 ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    return [obj isKindOfClass:NSDictionary.class] ? obj : @{};
 }
 
 static NSData *sl_read_exact_body(int fd, const SideloadHttpHeader *hdr, const char *initial, size_t initialLen, size_t maxBytes) {
@@ -1155,17 +1367,46 @@ static void sl_handle_client(int fd) {
         return;
     }
 
+    if (strcmp(hdr.method, "POST") == 0 && strcmp(hdr.path, "/api/camera/discover") == 0) {
+        static NSObject *guard;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{ guard = [NSObject new]; });
+        @synchronized (guard) {
+            char *args[] = {"/usr/libexec/unixnu-camera", "--discover", NULL};
+            pid_t pid;
+            int rc = posix_spawn(&pid, args[0], NULL, NULL, args, environ);
+            int status = 0;
+            if (!rc) {
+                pid_t result;
+                do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+                rc = result < 0 ? errno : (WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            }
+            sl_send_json_obj(fd, 200, "OK", @{@"ok": @(rc == 0), @"rc": @(rc),
+                @"discovery": sl_cam_report(ASTON_DISCOVERY_STATUS)});
+        }
+        close(fd);
+        return;
+    }
+
     if (strcmp(hdr.method, "GET") == 0 && strcmp(hdr.path, "/api/camera/status") == 0) {
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
             AstonCamStatus st = {0};
             int32_t rc = sl_cam_get_status_locked(&st);
-            BOOL tbl = [NSFileManager.defaultManager isReadableFileAtPath:kCamTablePath];
+            NSMutableDictionary *tables = [NSMutableDictionary dictionary];
+            for (uint32_t i = 1; i < ASTON_CAM_MODE_COUNT; ++i)
+                tables[sl_cam_name(i)] = @(sl_cam_load_table_locked(i) != nil);
+            BOOL tbl = [tables[@"imx890"] boolValue];
             res = @{
                 @"ok": @(rc == 0),
                 @"rc": @(rc),
                 @"service_open": @(gCamConn != 0),
                 @"table_present": @(tbl),
+                @"tables": tables,
+                @"native_owner": @(gNativeOwner),
+                @"provider": sl_cam_report(ASTON_PROVIDER_STATUS),
+                @"discovery": sl_cam_report(ASTON_DISCOVERY_STATUS),
+                @"sensor": sl_cam_name(st.stream_mode) ?: @"unknown",
                 @"probe": sl_read_camera_probe(),
                 @"status": sl_cam_status_dict(&st),
             };
@@ -1184,12 +1425,9 @@ static void sl_handle_client(int fd) {
         }
         id obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
         NSDictionary *writes = [obj isKindOfClass:[NSDictionary class]] ? obj[@"writes"] : nil;
-        if (![writes isKindOfClass:[NSDictionary class]] ||
-            ![writes[@"initialize"] isKindOfClass:[NSArray class]] ||
-            ![writes[@"preview_mode"] isKindOfClass:[NSArray class]] ||
-            ![writes[@"stream_on"] isKindOfClass:[NSArray class]] ||
-            ![writes[@"stream_off"] isKindOfClass:[NSArray class]]) {
-            sl_send_json_obj(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"invalid sensor JSON schema"});
+        uint32_t selected = writes ? sl_cam_mode(obj[@"sensor"]) : ASTON_CAM_MODE_COUNT;
+        if (!sl_cam_matches(body, selected)) {
+            sl_send_json_obj(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"Unrecognized PJE110 preview table"});
             close(fd);
             return;
         }
@@ -1199,8 +1437,8 @@ static void sl_handle_client(int fd) {
                                    withIntermediateDirectories:YES
                                                     attributes:@{NSFilePosixPermissions: @0755}
                                                          error:nil];
-            saved = [body writeToFile:kCamTablePath atomically:YES];
-            if (saved) gCamTable = obj;
+            saved = [body writeToFile:sl_cam_path(selected) atomically:YES];
+            if (saved) gCamTables[selected] = obj;
         });
         sl_send_json_obj(fd, saved ? 200 : 500, saved ? "OK" : "Internal Server Error", @{
             @"ok": @(saved),
@@ -1216,95 +1454,16 @@ static void sl_handle_client(int fd) {
     if (strcmp(hdr.method, "POST") == 0 && strcmp(hdr.path, "/api/camera/start") == 0) {
         char modeBuf[32] = "tpg";
         (void)sideload_extract_query_param(hdr.query, "mode", modeBuf, sizeof(modeBuf));
-        uint32_t camMode = (strcmp(modeBuf, "imx890") == 0) ? ASTON_CAM_MODE_IMX890 : ASTON_CAM_MODE_TPG;
-        NSString *modeStr = (camMode == ASTON_CAM_MODE_IMX890) ? @"imx890" : @"tpg";
+        NSString *modeStr = [NSString stringWithUTF8String:modeBuf];
+        uint32_t camMode = sl_cam_mode(modeStr);
+        if (camMode >= ASTON_CAM_MODE_COUNT) {
+            sl_send_json_obj(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"Unknown camera"});
+            close(fd);
+            return;
+        }
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
-            const SlIoKit *ik = sl_iokit();
-            int32_t rc = sl_cam_ensure_open_locked();
-            if (rc != 0) {
-                res = @{@"ok": @NO, @"step": @"open", @"rc": @(rc)};
-                return;
-            }
-            NSDictionary *tbl = nil;
-            if (camMode == ASTON_CAM_MODE_IMX890) {
-                tbl = sl_cam_load_table_locked();
-                if (!tbl) {
-                    res = @{@"ok": @NO, @"step": @"table", @"error": @"imx890-preview.json not uploaded"};
-                    return;
-                }
-            }
-            AstonCamStatus st = {0};
-            size_t outSz = sizeof(st);
-            uint64_t modeArg = camMode;
-            rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_POWER_ON, &modeArg, 1, NULL, 0, NULL, NULL, &st, &outSz);
-            if (rc != 0) {
-                (void)sl_cam_get_status_locked(&st);
-                res = @{@"ok": @NO, @"step": @"power_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                return;
-            }
-            if (camMode == ASTON_CAM_MODE_IMX890) {
-                NSDictionary *writes = tbl[@"writes"];
-                rc = sl_cam_send_writes_locked(writes[@"initialize"]);
-                if (rc != 0) {
-                    (void)sl_cam_get_status_locked(&st);
-                    sl_cam_close_locked();
-                    res = @{@"ok": @NO, @"step": @"initialize", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                    return;
-                }
-                rc = sl_cam_send_writes_locked(writes[@"preview_mode"]);
-                if (rc != 0) {
-                    (void)sl_cam_get_status_locked(&st);
-                    sl_cam_close_locked();
-                    res = @{@"ok": @NO, @"step": @"preview_mode", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                    return;
-                }
-            }
-            AstonCamStartReq req = {0};
-            if (camMode == ASTON_CAM_MODE_IMX890) {
-                req.mode = ASTON_CAM_MODE_IMX890;
-                req.width = 4096u;
-                req.height = 3072u;
-                req.dt = 0x2bu;
-                req.bpp = 10u;
-                req.stride = 5120u;
-                req.frame_bytes = 5120u * 3072u;
-                req.settle_cnt = 0x2eu;
-            } else {
-                req.mode = ASTON_CAM_MODE_TPG;
-                req.width = 640u;
-                req.height = 480u;
-                req.dt = 0x2bu;
-                req.bpp = 10u;
-                req.stride = 800u;
-                req.frame_bytes = 800u * 480u;
-                req.settle_cnt = 0u;
-            }
-            outSz = sizeof(st);
-            rc = ik->callMethod(gCamConn, ASTON_CAM_SEL_START_STREAM, NULL, 0, &req, sizeof(req), NULL, NULL, &st, &outSz);
-            if (rc != 0) {
-                (void)sl_cam_get_status_locked(&st);
-                sl_cam_close_locked();
-                res = @{@"ok": @NO, @"step": @"start_stream", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                return;
-            }
-            rc = sl_cam_map_locked();
-            if (rc != 0) {
-                sl_cam_close_locked();
-                res = @{@"ok": @NO, @"step": @"map", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                return;
-            }
-            if (camMode == ASTON_CAM_MODE_IMX890) {
-                rc = sl_cam_send_writes_locked(tbl[@"writes"][@"stream_on"]);
-                if (rc != 0) {
-                    (void)sl_cam_get_status_locked(&st);
-                    sl_cam_close_locked();
-                    res = @{@"ok": @NO, @"step": @"stream_on", @"rc": @(rc), @"status": sl_cam_status_dict(&st)};
-                    return;
-                }
-            }
-            gCamModeActive = camMode;
-            res = @{@"ok": @YES, @"mode": modeStr, @"status": sl_cam_status_dict(&st)};
+            res = sl_cam_start_locked(camMode);
         });
         sl_send_json_obj(fd, [res[@"ok"] boolValue] ? 200 : 500,
                          [res[@"ok"] boolValue] ? "OK" : "Internal Server Error", res);
@@ -1320,6 +1479,7 @@ static void sl_handle_client(int fd) {
         long gain = gainBuf[0] ? strtol(gainBuf, NULL, 10) : -1;
         __block int32_t rc = 0;
         dispatch_sync(gOpQueue, ^{
+            if (gNativeOwner || gCamModeActive != ASTON_CAM_MODE_IMX890) { rc = -19; return; }
             NSMutableArray *list = [NSMutableArray array];
             if (coarse >= 4 && coarse <= 65535) {
                 [list addObject:@{@"register": @(0x0202), @"value": @((coarse >> 8) & 0xff), @"value_bytes": @1, @"delay_us": @0}];
@@ -1344,27 +1504,8 @@ static void sl_handle_client(int fd) {
         __block int32_t errRc = -1;
         __block AstonCamFrameInfo fi = {0};
         dispatch_sync(gOpQueue, ^{
-            const SlIoKit *ik = sl_iokit();
-            if (!gCamConn || !gCamMapAddr[0] || !gCamMapAddr[1] || !ik->ready) {
-                errRc = -19;
-                return;
-            }
-            AstonCamStatus st = {0};
-            if (sl_cam_get_status_locked(&st) != 0 || !st.stream_active) {
-                errRc = -19;
-                return;
-            }
-            uint64_t timeoutArg = 1200u;
-            size_t outSz = sizeof(fi);
-            errRc = ik->callMethod(gCamConn, ASTON_CAM_SEL_GRAB_FRAME, &timeoutArg, 1, NULL, 0, NULL, NULL, &fi, &outSz);
-            if (errRc != 0) return;
-            uint32_t idx = fi.buf_idx & 1u;
-            if (fi.bytes > gCamMapSize[idx]) {
-                errRc = -28;
-                return;
-            }
-            jpg = sl_encode_raw10_jpeg((const uint8_t *)(uintptr_t)gCamMapAddr[idx], st.width, st.height, st.stride, bayerOrder);
-            if (!jpg) errRc = -12;
+            if (gNativeOwner) { errRc = -16; return; }
+            jpg = sl_cam_frame_locked(bayerOrder, NO, &fi, &errRc);
         });
         if (!jpg) {
             sl_send_json_obj(fd, 503, "Service Unavailable", @{@"ok": @NO, @"rc": @(errRc), @"seq": @(fi.seq)});
@@ -1378,18 +1519,7 @@ static void sl_handle_client(int fd) {
     if (strcmp(hdr.method, "POST") == 0 && strcmp(hdr.path, "/api/camera/stop") == 0) {
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
-            const SlIoKit *ik = sl_iokit();
-            AstonCamStatus st = {0};
-            if (gCamConn && ik->ready) {
-                if (gCamModeActive == ASTON_CAM_MODE_IMX890) {
-                    NSDictionary *tbl = sl_cam_load_table_locked();
-                    if (tbl) (void)sl_cam_send_writes_locked(tbl[@"writes"][@"stream_off"]);
-                }
-                size_t outSz = sizeof(st);
-                (void)ik->callMethod(gCamConn, ASTON_CAM_SEL_STOP_STREAM, NULL, 0, NULL, 0, NULL, NULL, &st, &outSz);
-            }
-            sl_cam_close_locked();
-            res = @{@"ok": @YES, @"status": sl_cam_status_dict(&st)};
+            res = gNativeOwner ? @{@"ok": @NO, @"step": @"busy"} : sl_cam_stop_locked();
         });
         sl_send_json_obj(fd, 200, "OK", res);
         close(fd);
@@ -1449,6 +1579,7 @@ int main(int argc, const char **argv) {
 
         NSLog(@"[UniXNU Sideload] listening on 0.0.0.0:%u", gListenPort);
 
+        sl_cam_listen();
         if (bootRepair) {
             for (int delaySec = 15; delaySec <= 45; delaySec += 30) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delaySec * NSEC_PER_SEC), gOpQueue, ^{

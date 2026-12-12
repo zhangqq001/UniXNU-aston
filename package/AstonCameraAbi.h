@@ -14,6 +14,9 @@ extern "C" {
 enum AstonCamMode {
     ASTON_CAM_MODE_TPG = 0,
     ASTON_CAM_MODE_IMX890 = 1,
+    ASTON_CAM_MODE_S5K3P9 = 2,
+    ASTON_CAM_MODE_IMX355 = 3,
+    ASTON_CAM_MODE_COUNT = 4,
 };
 
 enum AstonCamSelector {
@@ -47,6 +50,28 @@ typedef struct {
     uint32_t frame_bytes;
     uint32_t settle_cnt;
 } AstonCamStartReq;
+
+// RAW10 capture geometry shared by the IOKit user client and the USB UI.
+static inline int aston_cam_layout(uint32_t mode, AstonCamStartReq *out) {
+    if (!out || mode >= ASTON_CAM_MODE_COUNT) return 0;
+    out->mode = mode;
+    out->dt = 0x2b;
+    out->bpp = 10;
+    switch (mode) {
+    case ASTON_CAM_MODE_TPG:
+        out->width = 640; out->height = 480; out->settle_cnt = 0; break;
+    case ASTON_CAM_MODE_IMX890:
+        out->width = 4096; out->height = 3072; out->settle_cnt = 46; break;
+    case ASTON_CAM_MODE_S5K3P9:
+        out->width = 2304; out->height = 1728; out->settle_cnt = 28; break;
+    case ASTON_CAM_MODE_IMX355:
+        out->width = 3264; out->height = 2448; out->settle_cnt = 32; break;
+    default: return 0;
+    }
+    out->stride = out->width / 4u * 5u;
+    out->frame_bytes = out->stride * out->height;
+    return out->frame_bytes <= ASTON_CAM_MAX_FRAME_BYTES;
+}
 
 typedef struct {
     uint32_t seq;

@@ -22,29 +22,35 @@ code = r"""
 #include "AstonCameraAbi.h"
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
+static void IOSleep(unsigned) {}
 """ + section("constexpr uint64_t kTlmm", "struct Mmio {") + r"""
 struct Mmio {
     bool base = true;
-    uint32_t reg[1024] = {};
+    uint64_t mapped = 0;
+    uint32_t reg[2048] = {};
     uint32_t done = 1, resetAck = 1u << 24;
     std::vector<uint32_t> queue, executed;
     bool open(uint64_t address, uint32_t len) {
-        assert(address == 0xac15000 && len == 4096);
+        assert((address == 0xac15000 || address == 0xac16000) && len == 4096);
+        if (!mapped) mapped = address;
+        base = true;
         return base;
     }
+    void close() { base = false; mapped = 0; }
     uint32_t read(unsigned off) {
-        if (off == 0x304) return queue.size();
+        if (off == 0x304 || off == 0x504) return queue.size();
         return reg[off/4];
     }
     void write(unsigned off, uint32_t value) {
         reg[off/4] = value;
+        if (!mapped) return; // PHY and TPG use the same offsets for other registers.
         switch (off) {
         case 0x004: reg[0xc0c/4] = resetAck; break;
         case 0x034: reg[0xc0c/4] = 1u << 25; break;
-        case 0x310: queue.push_back(value); break;
+        case 0x510: case 0x310: queue.push_back(value); break;
         case 0xc08: reg[0xc0c/4] &= ~value; break;
         case 0x008:
-            assert(value == 1 && reg[0x300/4] == queue.size());
+            assert((value == 1 || value == 4) && reg[(value == 1 ? 0x300 : 0x500)/4] == queue.size());
             executed = queue;
             queue.clear();
             reg[0xc0c/4] = done;
@@ -54,8 +60,8 @@ struct Mmio {
 };
 """ + section("struct HardwareCci {", "struct CamssPipeline {") + r"""
 struct TestPipeline {
-    Mmio tpg;
-""" + section("    void startTpg13(", "    void startCsiphy2Cphy(") + r"""
+    Mmio tpg, csiphy;
+""" + section("    void startTpg13(", "    void startCsiphy2Cphy(") + section("    void startDphy(", "    void stopCsiphy(") + r"""
 };
 
 using addr64_t = uint64_t;
@@ -159,7 +165,41 @@ int main() {
     assert(c.identify(ver,chip) == -8 && chip == 0x1234);
     c.io.resetAck = 0;
     assert(c.identify(ver,chip) == -110 && !chip && !c.lastIrq);
+    c.io.resetAck = 1u << 24;
+    c.io.done = 1u << 12;
+    c.io.reg[0x21c/4] = 1;
+    c.io.reg[0x218/4] = 0x093110;
+    assert(c.identify(ver,chip,ASTON_CAM_MODE_S5K3P9) == 0 && chip == 0x3109);
+    assert(c.io.mapped == 0xac16000 && c.io.read(0x008) == 4 && c.io.read(0x200) == 0x260038);
+    assert((c.io.executed == std::vector<uint32_t>{0x30101,6,0x2b,0x2a,7}));
+    c.io.done = 1u << 16;
+    assert(c.writeReg(0x10,0x0100,0x0103,2)==0);
+    assert((c.io.executed == std::vector<uint32_t>{0x30101,6,0x01000149,3,7,0x108}));
+    c.io.done = 1u << 12;
+    c.io.reg[0x218/4] = 0x55031a;
+    assert(c.identify(ver,chip,ASTON_CAM_MODE_IMX355) == 0 && chip == 0x0355);
+    assert(c.io.mapped == 0xac15000 && c.io.read(0x008) == 4);
+    c.io.done = 1u << 29;
+    assert(c.identify(ver,chip,ASTON_CAM_MODE_IMX355) == -6);
+    c.io.done = 1;
+    c.io.reg[0x118/4] = 0x90081a;
+    assert(c.identify(ver,chip) == 0 && c.io.read(0x008) == 1);
     TestPipeline pipe;
+    AstonCamStartReq layout{};
+    assert(!aston_cam_layout(ASTON_CAM_MODE_COUNT,&layout));
+    for (unsigned m = 0; m < ASTON_CAM_MODE_COUNT; ++m) {
+        assert(aston_cam_layout(m,&layout) && cameraLayoutValid(layout));
+        assert(layout.frame_bytes <= kPreviewBytes && layout.stride % 16 == 0);
+        if (m < 2) continue;
+        assert(layout.width == (m == 2 ? 2304u : 3264u));
+        assert(layout.height == (m == 2 ? 1728u : 2448u));
+        pipe.startDphy(layout.settle_cnt);
+        assert(pipe.csiphy.read(0x1014)==0xd5 && pipe.csiphy.read(0x1000)==2);
+        for (unsigned b : {0xe00,0,0x400,0x800,0xc00})
+            assert(pipe.csiphy.read(b+8)==(m == 2 ? 28u : 32u));
+        layout.settle_cnt++;
+        assert(!cameraLayoutValid(layout));
+    }
     pipe.startTpg13(640,480,0x2b);
     assert(pipe.tpg.read(0x7c) == 0x028001e0 && pipe.tpg.read(0x80) == 0x2b);
     assert(pipe.tpg.read(0x84) == 0x20000008 && pipe.tpg.read(0x78) == 0);
@@ -175,4 +215,4 @@ with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
                     "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI, TPG1031, RAW10 layouts, DMA reuse, 12 buffer failures and status ABI OK")
+print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 layouts, DMA reuse, 12 buffer failures and status ABI OK")

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Rear IMX890 + SM8550 CAMSS capture on PJE110.
+// PJE110 camera routing. Only one sensor may own CSID-Lite0 and VFE-Lite0 at a time.
 // Round 4 verified Titan GDSC, MCLK2, IMX890 chip ID (0x0890), and CCI0 HW version (0x10070000).
 // Stage 2 adds Lucid OLE CAM_CC_PLL0, hardware CCI0 Master 0 Queue 0, apps_smmu bypass (0x800/0x820),
 // VFE-LITE0 + CSID-LITE0 + TPG13 self-test, CSIPHY2 3-phase C-PHY 2.1.2 for IMX890, and double-buffered
@@ -103,6 +103,30 @@ constexpr uint32_t kTpgCtrl = 0x064, kTpgVc0Cfg0 = 0x068, kTpgVc0Lfsr = 0x06c;
 constexpr uint32_t kTpgVc0Hbi = 0x070, kTpgVc0Vbi = 0x074, kTpgVc0Bars = 0x078;
 constexpr uint32_t kTpgVc0Dt0Cfg0 = 0x07c, kTpgVc0Dt0Cfg1 = 0x080, kTpgVc0Dt0Cfg2 = 0x084, kTpgClear = 0x1f4;
 
+// PJE110 live FDT: sensor slots 0, 3 and 1, respectively. The AON CCI
+// pads on master 1 of CCI1 are separate from its master 0 TLMM pads.
+struct SensorRoute {
+    uint64_t cciBase, phyBase;
+    uint32_t mclkRcg, mclkBranch, cciRcg, cciBranch, timerRcg, timerBranch, phyBranch;
+    uint16_t chipReg, chipId;
+    uint8_t resetPin, mclkPin, sda, scl, master, slave, phy;
+};
+constexpr SensorRoute kWide = {kCci0, kCsiphy2, kMclk2Rcg, kMclk2Branch,
+    kCamCci0Rcg, kCamCci0Branch, kCamCsi2PhyTimerRcg, kCamCsi2PhyTimerBranch, kCamCsiphy2Branch,
+    kChipIdRegister, kExpectedChipId, 117, 102, 110, 111, 0, kImx890, 2};
+constexpr SensorRoute kFront = {0x0ac16000, 0x0ace6000, 0x154c0, 0x155ec,
+    0x13a30, 0x13b5c, 0x15ab8, 0x15be4, 0x15be8,
+    0x0000, 0x3109, 120, 104, 208, 209, 1, 0x10, 1};
+constexpr SensorRoute kUltra = {kCci0, 0x0acea000, 0x15130, 0x1525c,
+    kCamCci0Rcg, kCamCci0Branch, 0x15d20, 0x15e4c, 0x15e50,
+    0x0016, 0x0355, 118, 101, 112, 113, 1, 0x1a, 3};
+
+const SensorRoute &routeFor(uint32_t mode) {
+    if (mode == ASTON_CAM_MODE_S5K3P9) return kFront;
+    if (mode == ASTON_CAM_MODE_IMX355) return kUltra;
+    return kWide;
+}
+
 struct Mmio {
     OSSharedPtr<IOMemoryMap> map;
     volatile uint32_t *base = nullptr;
@@ -176,6 +200,10 @@ struct Pin {
     uint32_t savedConfig = 0, savedOutput = 0;
     bool changed = false;
 
+    void close() {
+        restore();
+        io.close();
+    }
     bool open(unsigned number) {
         if (io.base) return true;
         if (!io.open(kTlmm + 0x1000 * number, 0x1000)) return false;
@@ -192,10 +220,10 @@ struct Pin {
         changed = true;
         io.write(0, (savedConfig & ~0x3ffu) | (1u << 2) | (1u << 6));
     }
-    void cciFunction() {
+    void cciFunction(bool master1 = false) {
         changed = true;
-        // func 1 (cci_i2c), 4 mA drive, pull-up (bits 1:0 = 3)
-        io.write(0, (savedConfig & ~0x3ffu) | (1u << 2) | (1u << 6) | 3u);
+        // Function 1, 4 mA on the wide sensor, 6 mA on master 1.
+        io.write(0, (savedConfig & ~0x3ffu) | (1u << 2) | ((master1 ? 2u : 1u) << 6) | 3u);
     }
     void releaseLine(bool release) {
         changed = true;
@@ -320,6 +348,9 @@ struct Rail {
 struct SensorPower {
     Rail vio{"ldob10", 1800}, vana{"ldom3", 2800}, custom1{"ldom5", 1800},
          digital{"ldom1", 1104}, custom2{"ldom7", 2800};
+    Rail frontAnalog{"ldom4", 2800}, frontDigital{"ldog2", 1056};
+    Rail ultraAnalog{"ldom6", 2850}, ultraDigital{"ldom2", 1200};
+    uint32_t mode = ASTON_CAM_MODE_IMX890;
     Rail phy0p9{"ldoe1", 880}, phy1p2{"ldoe3", 1200};
     Mmio gcc, cam, rsc;
     Pin reset, mclk, vaf, cciSda, cciScl;
@@ -369,7 +400,7 @@ struct SensorPower {
             }
             rail->address = res.address;
         }
-        Rail *phyRails[] = {&phy0p9, &phy1p2};
+        Rail *phyRails[] = {&phy0p9, &phy1p2, &frontAnalog, &frontDigital, &ultraAnalog, &ultraDigital};
         for (Rail *rail : phyRails) {
             QcomRpmhResource res{};
             if (!qcom_cmd_db_find(reinterpret_cast<const uint8_t *>(buffer), kCommandDbSize, rail->resource, &res)) {
@@ -459,8 +490,8 @@ struct SensorPower {
     }
 
     bool vote(Rail &rail, bool enable) {
-        if (!rail.address) return false;
         if (!enable && !rail.enabled) return true;
+        if (!rail.address) return false;
         if (enable) {
             rail.enabled = true;
             const uint32_t addresses[] = {rail.address, rail.address + 8, rail.address + 4};
@@ -639,23 +670,23 @@ struct SensorPower {
         }
 
         if (withSensorMclk) {
-            oldMclk = cam.read(kMclk2Branch);
-            oldRcg = cam.read(kMclk2Rcg + 4);
+            oldMclk = cam.read(routeFor(mode).mclkBranch);
+            oldRcg = cam.read(routeFor(mode).mclkRcg + 4);
             constexpr uint32_t kRcgFields = 0x371f;
             if ((oldRcg & kRcgFields) != 1) {
-                if ((oldMclk & 1) || !cam.wait(kMclk2Rcg, 1, 0)) return -76;
+                if ((oldMclk & 1) || !cam.wait(routeFor(mode).mclkRcg, 1, 0)) return -76;
                 changedRcg = true;
-                cam.write(kMclk2Rcg + 4, (oldRcg & ~kRcgFields) | 1);
-                cam.write(kMclk2Rcg, cam.read(kMclk2Rcg) | 1);
-                if (!cam.wait(kMclk2Rcg, 1, 0)) return -77;
+                cam.write(routeFor(mode).mclkRcg + 4, (oldRcg & ~kRcgFields) | 1);
+                cam.write(routeFor(mode).mclkRcg, cam.read(routeFor(mode).mclkRcg) | 1);
+                if (!cam.wait(routeFor(mode).mclkRcg, 1, 0)) return -77;
             }
             mclk.clockFunction();
             if (!(oldMclk & 1)) {
                 changedMclk = true;
-                cam.write(kMclk2Branch, oldMclk | 1);
+                cam.write(routeFor(mode).mclkBranch, oldMclk | 1);
             }
-            const bool clocked = cam.wait(kMclk2Branch, kClockOff, 0);
-            aston_camera_probe_stats[10] = static_cast<int32_t>(cam.read(kMclk2Branch));
+            const bool clocked = cam.wait(routeFor(mode).mclkBranch, kClockOff, 0);
+            aston_camera_probe_stats[10] = static_cast<int32_t>(cam.read(routeFor(mode).mclkBranch));
             if (!clocked) return -78;
         }
         return 0;
@@ -669,11 +700,11 @@ struct SensorPower {
         if (!setRcg(kCamSlowAhbRcg, 0x371fu, 0x20eu)) return false;  // 80 MHz
         if (!setRcg(kCamFastAhbRcg, 0x371fu, 0x203u)) return false;  // 300 MHz
         if (!setRcg(kCamnocAxiRcg, 0x071fu, 0x203u)) return false;   // 300 MHz
-        if (!setRcg(kCamCci0Rcg, 0x371fu, 0x21fu)) return false;     // 37.5 MHz
+        if (!setRcg(routeFor(mode).cciRcg, 0x371fu, 0x21fu)) return false;     // 37.5 MHz
         if (!setRcg(kCamCphyRxRcg, 0x071fu, 0x105u)) return false;   // 400 MHz
         if (!setRcg(kCamIfeLiteRcg, 0x071fu, 0x105u)) return false;  // 400 MHz
         if (!setRcg(kCamIfeLiteCsidRcg, 0x071fu, 0x105u)) return false; // 400 MHz
-        if (!setRcg(kCamCsi2PhyTimerRcg, 0x071fu, 0x202u)) return false; // 400 MHz
+        if (!setRcg(routeFor(mode).timerRcg, 0x071fu, 0x202u)) return false; // 400 MHz
 
         if (!enableBranch(kCamCoreAhbBranch, kClockOff)) {
             // core_ahb can be HW gated on some revisions; ensure bit 0 set
@@ -682,7 +713,7 @@ struct SensorPower {
         const bool cpasOk = enableBranch(kCamCpasAhbBranch);
         const bool fastAhbOk = enableBranch(kCamCpasFastAhbBranch);
         const bool camnocOk = enableBranch(kCamnocAxiBranch);
-        const bool cciOk = enableBranch(kCamCci0Branch);
+        const bool cciOk = enableBranch(routeFor(mode).cciBranch);
         const bool cpasIfeOk = enableBranch(kCamCpasIfeLiteBranch);
         const bool ifeLiteOk = enableBranch(kCamIfeLiteBranch);
         const bool ifeAhbOk = enableBranch(kCamIfeLiteAhbBranch);
@@ -697,8 +728,8 @@ struct SensorPower {
             if (phy0p9.address) (void)vote(phy0p9, true);
             if (phy1p2.address) (void)vote(phy1p2, true);
             IODelay(100);
-            (void)enableBranch(kCamCsi2PhyTimerBranch);
-            (void)enableBranch(kCamCsiphy2Branch);
+            (void)enableBranch(routeFor(mode).timerBranch);
+            (void)enableBranch(routeFor(mode).phyBranch);
         }
 
         camssClksOn = cpasOk && fastAhbOk && camnocOk && cciOk && cpasIfeOk
@@ -708,9 +739,9 @@ struct SensorPower {
 
     void disableCamssClocks() {
         if (!cam.base) return;
-        disableBranch(kCamCsiphy2Branch);
-        disableBranch(kCamCsi2PhyTimerBranch);
-        disableBranch(kCamCci0Branch);
+        disableBranch(routeFor(mode).phyBranch);
+        disableBranch(routeFor(mode).timerBranch);
+        disableBranch(routeFor(mode).cciBranch);
         disableBranch(kCamCsidCsiphyRxBranch);
         disableBranch(kCamIfeLiteCsidBranch);
         disableBranch(kCamIfeLiteCphyRxBranch);
@@ -725,26 +756,46 @@ struct SensorPower {
         camssClksOn = false;
     }
 
-    int powerSensorOn(bool withSensor) {
-        if (!resolveRails() || !reset.open(117) || !mclk.open(102) || !vaf.open(52)) return -2;
+    int powerSensorOn(bool withSensor, uint32_t selected = ASTON_CAM_MODE_IMX890) {
+        mode = selected;
+        const auto &route = routeFor(mode);
+        if (!resolveRails()) return -2;
         if (withSensor) {
+            if (!reset.open(route.resetPin) || !mclk.open(route.mclkPin)) return -2;
+            if (mode == ASTON_CAM_MODE_IMX890 && !vaf.open(52)) return -2;
             reset.output(false);
-            if (!vote(vio, true)) return -3;
-            IOSleep(1);
-            if (!vote(vana, true)) return -4;
-            IOSleep(1);
-            if (!vote(custom1, true) || !vote(digital, true)) return -5;
-            vaf.output(true);
-            IOSleep(1);
-            if (!vote(custom2, true)) return -6;
-            IOSleep(1);
-            sensorPowered = true;
+            sensorPowered = true; // Also unwind a partial sequence on error.
+            if (mode == ASTON_CAM_MODE_S5K3P9) {
+                if (!vote(frontAnalog, true)) return -41;
+                if (!vote(frontDigital, true)) return -42;
+                if (!vote(vio, true)) return -43;
+                IOSleep(1);
+                reset.output(true);
+                IOSleep(1);
+            } else if (mode == ASTON_CAM_MODE_IMX355) {
+                if (!vote(ultraAnalog, true)) return -44;
+                IOSleep(1);
+                if (!vote(ultraDigital, true)) return -45;
+                IOSleep(1);
+                if (!vote(vio, true)) return -43;
+                IOSleep(1);
+            } else {
+                if (!vote(vio, true)) return -3;
+                IOSleep(1);
+                if (!vote(vana, true)) return -4;
+                IOSleep(1);
+                if (!vote(custom1, true) || !vote(digital, true)) return -5;
+                vaf.output(true);
+                IOSleep(1);
+                if (!vote(custom2, true)) return -6;
+                IOSleep(1);
+            }
         }
         const int clockResult = enableTitanAndClocks(withSensor);
         if (clockResult) return clockResult;
         if (withSensor) {
             IOSleep(1);
-            reset.output(true);
+            if (mode != ASTON_CAM_MODE_S5K3P9) reset.output(true);
             IOSleep(10);
         }
         return 0;
@@ -756,16 +807,21 @@ struct SensorPower {
         cciScl.restore();
         cciReady = false;
         disableCamssClocks();
-        if (reset.changed) reset.output(false);
+        if (reset.changed && mode != ASTON_CAM_MODE_S5K3P9) reset.output(false);
         if (changedMclk && cam.base) {
-            cam.write(kMclk2Branch, oldMclk);
-            clean = cam.wait(kMclk2Branch, kClockOff, kClockOff) && clean;
+            cam.write(routeFor(mode).mclkBranch, oldMclk);
+            clean = cam.wait(routeFor(mode).mclkBranch, kClockOff, kClockOff) && clean;
             changedMclk = false;
         }
+        if (reset.changed && mode == ASTON_CAM_MODE_S5K3P9) {
+            IOSleep(1);
+            reset.output(false);
+            IOSleep(1);
+        }
         if (changedRcg && cam.base) {
-            cam.write(kMclk2Rcg + 4, oldRcg);
-            cam.write(kMclk2Rcg, cam.read(kMclk2Rcg) | 1);
-            clean = cam.wait(kMclk2Rcg, 1, 0) && clean;
+            cam.write(routeFor(mode).mclkRcg + 4, oldRcg);
+            cam.write(routeFor(mode).mclkRcg, cam.read(routeFor(mode).mclkRcg) | 1);
+            clean = cam.wait(routeFor(mode).mclkRcg, 1, 0) && clean;
             changedRcg = false;
         }
         if (changedGdsc && cam.base) {
@@ -806,15 +862,32 @@ struct SensorPower {
             votedMm1 = false;
         }
         if (sensorPowered) {
-            clean = vote(custom2, false) && clean;
-            if (vaf.changed) vaf.output(false);
-            IOSleep(1);
-            clean = vote(digital, false) && clean;
-            clean = vote(vana, false) && clean;
-            clean = vote(custom1, false) && clean;
-            clean = vote(vio, false) && clean;
+            if (mode == ASTON_CAM_MODE_S5K3P9) {
+                clean = vote(vio, false) && clean;
+                clean = vote(frontDigital, false) && clean;
+                clean = vote(frontAnalog, false) && clean;
+            } else if (mode == ASTON_CAM_MODE_IMX355) {
+                clean = vote(vio, false) && clean;
+                IOSleep(1);
+                clean = vote(ultraDigital, false) && clean;
+                IOSleep(1);
+                clean = vote(ultraAnalog, false) && clean;
+            } else {
+                clean = vote(custom2, false) && clean;
+                if (vaf.changed) vaf.output(false);
+                IOSleep(1);
+                clean = vote(digital, false) && clean;
+                clean = vote(vana, false) && clean;
+                clean = vote(custom1, false) && clean;
+                clean = vote(vio, false) && clean;
+            }
             sensorPowered = false;
         }
+        cciSda.close();
+        cciScl.close();
+        reset.close();
+        mclk.close();
+        vaf.close();
         return clean;
     }
 };
@@ -826,6 +899,11 @@ struct HardwareCci {
     };
     Mmio io;
     uint32_t lastIrq = 0;
+    uint32_t mode = ASTON_CAM_MODE_IMX890;
+
+    bool second() const { return routeFor(mode).master == 1; }
+    uint32_t port(uint32_t offset) const { return offset + (second() ? 0x100 : 0); }
+    uint32_t queue(uint32_t offset) const { return offset + (second() ? 0x200 : 0); }
 
     void ack(uint32_t status) {
         io.write(kCciIrqClear0, status);
@@ -840,7 +918,7 @@ struct HardwareCci {
                 ack(st);
                 have |= st;
             }
-            if (have & kCciIrqError) {
+            if (have & (second() ? 0x60ee6000u : kCciIrqError)) {
                 if (seen) *seen = have;
                 return -6;  // NACK / bus error
             }
@@ -855,31 +933,31 @@ struct HardwareCci {
     }
 
     bool init(uint32_t &hwVersionOut) {
-        if (!io.open(kCci0, 0x1000)) return false;
+        if (!io.open(routeFor(mode).cciBase, 0x1000)) return false;
         hwVersionOut = io.read(kCciHwVersion);
         io.write(kCciIrqMask0, kCciIrqEnableMask);
         ack(0xffffffffu);
-        io.write(kCciResetCmd, kCciResetAll);
+        io.write(kCciResetCmd, second() ? 0x3f001u : kCciResetAll);
         if (waitStatus(kCciIrqResetDone, &lastIrq) != 0) return false;
         // Fast mode (400 kHz) from PJE110 DTS at 37.5 MHz cci_0_clk_src
-        io.write(kCciM0SclCtl, (0x26u << 16) | 0x38u);
-        io.write(kCciM0SdaCtl0, (0x28u << 16) | 0x28u);
-        io.write(kCciM0SdaCtl1, (0x16u << 16) | 0x23u);
-        io.write(kCciM0SdaCtl2, 0x3eu);
-        io.write(kCciM0MiscCtl, (6u << 4) | 3u);
+        io.write(port(kCciM0SclCtl), (0x26u << 16) | 0x38u);
+        io.write(port(kCciM0SdaCtl0), (0x28u << 16) | 0x28u);
+        io.write(port(kCciM0SdaCtl1), (0x16u << 16) | 0x23u);
+        io.write(port(kCciM0SdaCtl2), 0x3eu);
+        io.write(port(kCciM0MiscCtl), (6u << 4) | 3u);
         return true;
     }
 
     void recover() {
-        io.write(kCciHaltReq, kCciHaltM0);
-        (void)waitStatus(kCciIrqHaltAck);
+        io.write(kCciHaltReq, second() ? 2u : kCciHaltM0);
+        (void)waitStatus(second() ? 1u << 26 : kCciIrqHaltAck);
         uint32_t ver = 0;
         (void)init(ver);
     }
 
     int run(uint32_t wanted) {
-        io.write(kCciM0Q0ExecWords, io.read(kCciM0Q0CurWords));
-        io.write(kCciQueueStart, 1u);
+        io.write(queue(kCciM0Q0ExecWords), io.read(queue(kCciM0Q0CurWords)));
+        io.write(kCciQueueStart, second() ? 4u : 1u);
         uint32_t seen = 0;
         const int rc = waitStatus(wanted, &seen);
         if (rc) recover();
@@ -893,57 +971,60 @@ struct HardwareCci {
 
     int read16(uint8_t addr7, uint16_t reg, uint16_t &valOut) {
         if (!io.base) return -5;
-        if (io.read(kCciM0Q0CurWords) != 0) return -16;
-        io.write(kCciM0Q0LoadData, setParam(addr7));
-        io.write(kCciM0Q0LoadData, Lock);
-        io.write(kCciM0Q0LoadData, WriteNoStop | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8)
+        if (io.read(queue(kCciM0Q0CurWords)) != 0) return -16;
+        io.write(queue(kCciM0Q0LoadData), setParam(addr7));
+        io.write(queue(kCciM0Q0LoadData), Lock);
+        io.write(queue(kCciM0Q0LoadData), WriteNoStop | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8)
                  | (static_cast<uint32_t>(reg & 0xffu) << 16));
-        io.write(kCciM0Q0LoadData, Read | (2u << 4));
-        io.write(kCciM0Q0LoadData, Unlock);
-        const int rc = run(kCciIrqRdDone);
+        io.write(queue(kCciM0Q0LoadData), Read | (2u << 4));
+        io.write(queue(kCciM0Q0LoadData), Unlock);
+        const int rc = run(second() ? 1u << 12 : kCciIrqRdDone);
         if (rc) return rc;
-        if ((io.read(kCciM0ReadBufLvl) & 0xffu) != 1u) {
+        if ((io.read(port(kCciM0ReadBufLvl)) & 0xffu) != 1u) {
             const uint32_t seen = lastIrq;
             recover();
             lastIrq = seen;
             return -5;
         }
-        const uint32_t word = io.read(kCciM0ReadData);
+        const uint32_t word = io.read(port(kCciM0ReadData));
         valOut = static_cast<uint16_t>(((word >> 8) & 0xffu) << 8 | ((word >> 16) & 0xffu));
         return 0;
     }
 
-    int identify(uint32_t &version, uint16_t &chip) {
+    int identify(uint32_t &version, uint16_t &chip, uint32_t selected = ASTON_CAM_MODE_IMX890) {
+        if (routeFor(mode).cciBase != routeFor(selected).cciBase) io.close();
+        mode = selected;
+        const auto &route = routeFor(mode);
         lastIrq = 0;
         chip = 0;
         if (!init(version)) return -110;
-        const int rc = read16(kImx890, kChipIdRegister, chip);
+        const int rc = read16(route.slave, route.chipReg, chip);
         if (rc) return rc;
-        return chip == kExpectedChipId ? 0 : -8;
+        return chip == route.chipId ? 0 : -8;
     }
 
     int writeReg(uint8_t addr7, uint16_t reg, uint16_t val, uint8_t valueBytes) {
         if (!io.base) return -5;
         if (valueBytes != 1 && valueBytes != 2) return -22;
-        if (io.read(kCciM0Q0CurWords) != 0) return -16;
-        io.write(kCciM0Q0LoadData, setParam(addr7));
-        io.write(kCciM0Q0LoadData, Lock);
+        if (io.read(queue(kCciM0Q0CurWords)) != 0) return -16;
+        io.write(queue(kCciM0Q0LoadData), setParam(addr7));
+        io.write(queue(kCciM0Q0LoadData), Lock);
         const uint32_t len = static_cast<uint32_t>(2 + valueBytes);
         if (valueBytes == 1) {
-            io.write(kCciM0Q0LoadData, Write | (len << 4)
+            io.write(queue(kCciM0Q0LoadData), Write | (len << 4)
                      | (static_cast<uint32_t>(reg >> 8) << 8)
                      | (static_cast<uint32_t>(reg & 0xffu) << 16)
                      | (static_cast<uint32_t>(val & 0xffu) << 24));
         } else {
-            io.write(kCciM0Q0LoadData, Write | (len << 4)
+            io.write(queue(kCciM0Q0LoadData), Write | (len << 4)
                      | (static_cast<uint32_t>(reg >> 8) << 8)
                      | (static_cast<uint32_t>(reg & 0xffu) << 16)
                      | (static_cast<uint32_t>((val >> 8) & 0xffu) << 24));
-            io.write(kCciM0Q0LoadData, static_cast<uint32_t>(val & 0xffu));
+            io.write(queue(kCciM0Q0LoadData), static_cast<uint32_t>(val & 0xffu));
         }
-        io.write(kCciM0Q0LoadData, Unlock);
-        io.write(kCciM0Q0LoadData, Report | (1u << 8));
-        return run(kCciIrqReport);
+        io.write(queue(kCciM0Q0LoadData), Unlock);
+        io.write(queue(kCciM0Q0LoadData), Report | (1u << 8));
+        return run(second() ? 1u << 16 : kCciIrqReport);
     }
 };
 
@@ -951,10 +1032,16 @@ struct CamssPipeline {
     Mmio csid, vfe, csiphy, tpg, smmu;
     bool smmuOk = false;
 
-    bool mapAll() {
+    uint64_t mappedPhy = 0;
+    bool mapAll(uint32_t mode = ASTON_CAM_MODE_IMX890) {
+        const uint64_t base = routeFor(mode).phyBase;
+        if (mappedPhy != base) {
+            csiphy.close();
+            mappedPhy = base;
+        }
         return csid.open(kCsidLite0, 0x1000)
             && vfe.open(kVfeLite0, 0x1800)
-            && csiphy.open(kCsiphy2, 0x2000)
+            && csiphy.open(base, 0x2000)
             && tpg.open(kTpg13, 0x400)
             && smmu.open(kAppsSmmu, kSmmuSize);
     }
@@ -1127,7 +1214,48 @@ struct CamssPipeline {
         }
     }
 
-    void stopCsiphy2() {
+    // CSIPHY 2.1.2 D-PHY. The clock lane occupies 0xe00. Data lanes
+    // 0..3 are spaced by 0x400. Both phone modules use lane map 0x3210.
+    void startDphy(uint32_t settleCnt) {
+        csiphy.write(0x1000, 1);
+        IOSleep(1);
+        csiphy.write(0x1000, 2);
+        csiphy.write(0x1084, 0);
+        csiphy.write(0x108c, 0);
+        IODelay(1);
+        csiphy.write(0x101c, 0x7a);
+        csiphy.write(0x1018, 1);
+        csiphy.write(0x1014, 0xd5);
+        constexpr uint32_t bases[] = {0xe00, 0, 0x400, 0x800, 0xc00};
+        for (uint32_t b : bases) {
+            csiphy.write(b + 0x94, 0);
+            csiphy.write(b + 0xa0, 0);
+            csiphy.write(b + 0x90, 0x0f);
+            csiphy.write(b + 0x98, 8);
+            csiphy.write(b + 0x94, 7);
+            IODelay(1);
+        }
+        for (uint32_t b : bases) {
+            const bool clock = b == 0xe00;
+            csiphy.write(b + 0x30, 0);
+            if (clock) csiphy.write(b + 0x28, 4);
+            csiphy.write(b, clock ? 0x80 : 0x8e);
+            if (clock) csiphy.write(b + 0x0c, 0xff);
+            csiphy.write(b + 0x38, clock ? 0x1f : 0xfe);
+            csiphy.write(b + 0x2c, 1);
+            csiphy.write(b + 0x34, 0x0f);
+            csiphy.write(b + 0x1c, 0x0a);
+            csiphy.write(b + 0x14, 0x60);
+            csiphy.write(b + 0x3c, 0xb8);
+            csiphy.write(b + 4, 0x0c);
+            csiphy.write(b + 0x20, 0);
+            csiphy.write(b + 8, settleCnt);
+            csiphy.write(b + 0x10, 0x52);
+        }
+        for (uint32_t off = 0x102c; off <= 0x1054; off += 4) csiphy.write(off, 0);
+    }
+
+    void stopCsiphy() {
         if (!csiphy.base) return;
         csiphy.write(0x1014, 0u);
         csiphy.write(0x1018, 0u);
@@ -1138,15 +1266,13 @@ struct CamssPipeline {
 constexpr uint32_t kPreviewBytes = 5120u * 3072u;
 static_assert(kPreviewBytes <= ASTON_CAM_MAX_FRAME_BYTES, "IMX890 RAW10 frame");
 
-// Only the two RAW10 layouts programmed by the current sensor table and TPG
-// may drive the VFE. Never size DMA from an independent user byte count.
+// Validate against the same geometry used by the sensor mode extractor.
 bool cameraLayoutValid(const AstonCamStartReq &req) {
-    if (req.mode > ASTON_CAM_MODE_IMX890 || req.dt != 0x2bu || req.bpp != 10u) return false;
-    const bool preview = req.mode == ASTON_CAM_MODE_IMX890;
-    return req.width == (preview ? 4096u : 640u)
-        && req.height == (preview ? 3072u : 480u)
-        && req.stride == (preview ? 5120u : 800u)
-        && req.frame_bytes == req.stride * req.height;
+    AstonCamStartReq layout{};
+    return aston_cam_layout(req.mode, &layout) && req.dt == layout.dt && req.bpp == layout.bpp
+        && req.width == layout.width && req.height == layout.height
+        && req.stride == layout.stride && req.frame_bytes == layout.frame_bytes
+        && req.settle_cnt == layout.settle_cnt;
 }
 
 // The VFE takes one 40-bit physical base per frame, in units of 256 bytes.
@@ -1190,6 +1316,7 @@ struct RuntimeEngine {
     uint32_t latestNonZero = 0, latestHash = 0;
     uint64_t latestTimestampNs = 0;
     uint32_t csidIrqLast = 0, lastErr = 0;
+    uint16_t sensorId = 0;
     uint32_t bootCciId = 0, bootCciVer = 0, bootCsiphyVer = 0;
     int bootCciResult = -19;
     uint32_t bootCciIrq = 0;
@@ -1244,7 +1371,7 @@ struct RuntimeEngine {
         memset(out, 0, sizeof(*out));
         out->stage = aston_camera_probe_stats[0];
         out->chip_id = static_cast<uint32_t>(aston_camera_probe_stats[1]);
-        out->native_cci_id = bootCciId;
+        out->native_cci_id = mode == ASTON_CAM_MODE_TPG ? bootCciId : sensorId;
         out->cci_ver = bootCciVer;
         out->pll0_ok = bootPll0Ok ? 1u : 0u;
         out->smmu_ok = bootSmmuOk ? 1u : 0u;
@@ -1503,7 +1630,7 @@ extern "C" int aston_camera_get_status(AstonCamStatus *out) {
 }
 
 extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
-    if (!out || !gEngine.lock || mode > ASTON_CAM_MODE_IMX890) return -22;
+    if (!out || !gEngine.lock || mode >= ASTON_CAM_MODE_COUNT) return -22;
     IOLockLock(gEngine.lock);
     if (gEngine.streaming || gEngine.workerRunning) {
         gEngine.fillStatus(out);
@@ -1518,23 +1645,25 @@ extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
         (void)gEngine.power.stop();
         gEngine.powered = false;
     }
-    const bool withSensor = (mode == ASTON_CAM_MODE_IMX890);
-    int rc = gEngine.power.powerSensorOn(withSensor);
+    const bool withSensor = mode != ASTON_CAM_MODE_TPG;
+    const auto &route = routeFor(mode);
+    gEngine.mode = mode;
+    gEngine.sensorId = 0;
+    int rc = gEngine.power.powerSensorOn(withSensor, mode);
     if (rc == 0) {
         if (!gEngine.power.enableCamssClocks(withSensor)) {
             rc = -70;
-        } else if (!gEngine.camss.mapAll()) {
+        } else if (!gEngine.camss.mapAll(mode)) {
             rc = -71;
         } else if (withSensor) {
-            if (!gEngine.power.cciSda.open(110) || !gEngine.power.cciScl.open(111)) {
+            if (!gEngine.power.cciSda.open(route.sda) || !gEngine.power.cciScl.open(route.scl)) {
                 rc = -2;
             } else {
-                gEngine.power.cciSda.cciFunction();
-                gEngine.power.cciScl.cciFunction();
+                gEngine.power.cciSda.cciFunction(route.master != 0);
+                gEngine.power.cciScl.cciFunction(route.master != 0);
                 IODelay(10);
                 uint32_t ver = 0;
-                uint16_t id = 0;
-                rc = gEngine.cci.identify(ver, id);
+                rc = gEngine.cci.identify(ver, gEngine.sensorId, mode);
             }
         }
     }
@@ -1555,14 +1684,14 @@ extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
 extern "C" int aston_camera_cci_write_batch(const AstonCamRegWrite *writes, uint32_t count) {
     if (!writes || !count || count > ASTON_CAM_MAX_BATCH || !gEngine.lock) return -22;
     IOLockLock(gEngine.lock);
-    if (!gEngine.powered || !gEngine.cci.io.base) {
+    if (!gEngine.powered || gEngine.mode == ASTON_CAM_MODE_TPG || !gEngine.cci.io.base) {
         IOLockUnlock(gEngine.lock);
         return -19;
     }
     int rc = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &w = writes[i];
-        rc = gEngine.cci.writeReg(kImx890, w.reg, w.val, w.value_bytes);
+        rc = gEngine.cci.writeReg(routeFor(gEngine.mode).slave, w.reg, w.val, w.value_bytes);
         if (rc != 0) {
             gEngine.lastErr = static_cast<uint32_t>(rc);
             break;
@@ -1577,11 +1706,11 @@ extern "C" int aston_camera_cci_write_batch(const AstonCamRegWrite *writes, uint
 extern "C" int aston_camera_cci_read16(uint16_t reg, uint16_t *val_out) {
     if (!val_out || !gEngine.lock) return -22;
     IOLockLock(gEngine.lock);
-    if (!gEngine.powered || !gEngine.cci.io.base) {
+    if (!gEngine.powered || gEngine.mode == ASTON_CAM_MODE_TPG || !gEngine.cci.io.base) {
         IOLockUnlock(gEngine.lock);
         return -19;
     }
-    const int rc = gEngine.cci.read16(kImx890, reg, *val_out);
+    const int rc = gEngine.cci.read16(routeFor(gEngine.mode).slave, reg, *val_out);
     IOLockUnlock(gEngine.lock);
     return rc;
 }
@@ -1645,9 +1774,12 @@ extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamSt
     if (req->mode == ASTON_CAM_MODE_TPG) {
         gEngine.camss.startCsid(true, false, 0, 4, 0x3210u, gEngine.dt);
         gEngine.camss.startTpg13(gEngine.width, gEngine.height, gEngine.dt);
-    } else {
+    } else if (req->mode == ASTON_CAM_MODE_IMX890) {
         gEngine.camss.startCsid(false, true, 2, 3, 0x210u, gEngine.dt);
-        gEngine.camss.startCsiphy2Cphy(req->settle_cnt ? req->settle_cnt : 0x2eu);
+        gEngine.camss.startCsiphy2Cphy(req->settle_cnt);
+    } else {
+        gEngine.camss.startCsid(false, false, routeFor(req->mode).phy, 4, 0x3210u, gEngine.dt);
+        gEngine.camss.startDphy(req->settle_cnt);
     }
 
     gEngine.streaming = true;
@@ -1659,7 +1791,7 @@ extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamSt
         gEngine.streaming = false;
         gEngine.workerRunning = false;
         gEngine.camss.stopTpg13();
-        gEngine.camss.stopCsiphy2();
+        gEngine.camss.stopCsiphy();
         gEngine.camss.stopCsid();
         gEngine.camss.stopVfe();
         gEngine.lastErr = static_cast<uint32_t>(-103);
@@ -1722,7 +1854,7 @@ extern "C" int aston_camera_stop_stream(AstonCamStatus *out) {
             (void)IOLockSleepDeadline(gEngine.lock, &gEngine.workerRunning, deadline, THREAD_UNINT);
         }
         gEngine.camss.stopTpg13();
-        gEngine.camss.stopCsiphy2();
+        gEngine.camss.stopCsiphy();
         gEngine.camss.stopCsid();
         gEngine.camss.stopVfe();
     }
