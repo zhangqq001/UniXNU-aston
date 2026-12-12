@@ -20,7 +20,7 @@ resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_ou
 # aston: optimized for size (-Os) except the packet path, which keeps -O2: at -O2 the stack's 1019 KiB of code left the native kernel
 # 32 KiB more than the iPhone17,2 collection has room for (CI 43259190780); -Os elsewhere saves about 125 KiB.
 HOT = {'ath12k_ce', 'ath12k_dp', 'ath12k_dp_rx', 'ath12k_dp_tx', 'ath12k_hal', 'w7_ce', 'w7_dp', 'w7_dp_rx', 'w7_dp_tx', 'w7_hal',
-       'w7_hal_rx', 'w7_hal_tx', 'w7_hal_wcn7850', 'mac80211_rx', 'mac80211_tx', 'mac80211_agg-rx', 'mac80211_wme', 'nw_net', 'nw_netdev'}
+       'w7_hal_rx', 'w7_hal_tx', 'mac80211_rx', 'mac80211_tx', 'nw_net', 'nw_netdev'}
 flags = ['-target', TRIPLE, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
          '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',

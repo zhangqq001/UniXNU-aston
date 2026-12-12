@@ -333,7 +333,7 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json'):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng')]
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Os', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng')]
     run(cmd, cwd=rc['directory'])
 
 
@@ -527,11 +527,11 @@ for stem, extra in [('AstonBootScreen', ('-I', str(FONT))), ('AstonDisplayWindow
                     # GPU power, GMU and the Metal accelerator publication (sheng-gpu-power, sheng-gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
-    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
+    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), ('-Os',) + extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in ([('WifiNet', ('-I', str(WIFI / 'include')))] if WITH_WIFI else []) + [
         ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ()), ('AstonCameraService', ())]:
-    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
+    compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), ('-Os',) + extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
     board_objects.append(board_dir / (stem + '.late.o'))
