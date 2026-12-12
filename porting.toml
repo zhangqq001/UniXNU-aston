@@ -158,6 +158,11 @@ next_action = ["Record the firmware memory map and each DMA consumer when changi
 
 [[area.evidence]]
 kind = "source"
+reference = "package/AstonCameraProbe.cpp"
+result = "The camera worker requests two 15 MiB RAW10 buffers before its eight-second sensor delay. Each VFE address must be 256-byte aligned and the entire frame must fit in 40 bits. The driver checks physical adjacency across all returned segments and retains the previous pair on failure."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/UniXNU-sheng/blob/689400177f93219a38bd7cf5ae2e9f5782adc594/dts/sheng.dts"
 result = "Implementation and configuration described in this section"
 
@@ -539,10 +544,19 @@ findings = [
     "The Android driver also identified IMX355 in slot 1 and OV02B in slot 2. Android CameraService reports six devices through the Qualcomm provider.",
     "On 8b71cf9 the GPIO read returned 0x0890 on the first attempt. The hardware CCI ID stayed zero and the IMX890 power request returned -8. The TPG counter reached 398 and three JPEGs showed random pixels. The PJE110 device tree selects cam-tpg1031. Its RAW10 encoding starts at bit 28 and mode 8 selects color bars.",
     "CCI0 now uses the Ace 3 command opcodes for addressed reads and locked writes. The probe publishes CciResult and CciIrq before the first runtime stream. The on-device app and USB client use the loopback camera endpoints. Status includes a sampled frame hash so a client can check for changing buffers without retrieving a photograph.",
+    "On cf2ff55, hardware CCI returned 0x0890 and all three TPG samples showed stationary bars. Two IMX890 requests completed initialization and preview writes but failed with -12 before installing the RAW10 dimensions. The old frame count came from the preceding TPG stream.",
+    "The camera worker now tries to reserve the preview pair before the sensor delay. The small TPG pair remains available if reservation fails. Power-on clears stale frame statistics. PreviewBufferResult and BufferCapacity report the boot allocation and per-buffer capacity. Runtime last_err distinguishes allocation, preparation, physical layout, SMMU lock and worker launch failures.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["GPIO sensor identification and TPG DMA have run on PJE110. Hardware CCI, the corrected bar pattern and IMX890 RAW10 streaming need device verification. The native Apple camera daemon remains disabled."]
-next_action = ["Verify CciResult=0 and NativeCciId=0x0890 in AstonCameraProbe, inspect a TPG JPEG for stationary bars and check changing 4096 by 3072 IMX890 buffers through the USB camera status endpoint."]
+limits = ["Hardware CCI and TPG bars work on PJE110. The original -12 did not identify the failing allocation or lock. Early allocation and IMX890 RAW10 capture need device verification. The native Apple camera daemon remains disabled."]
+next_action = ["Read PreviewBufferResult and BufferCapacity before streaming. Check 4096 by 3072, stride 5120, growing frame counts and changing hashes over USB. On failure record last_err and csid_irq_last. Confirm stream_active=0 after stop."]
+
+[[area.evidence]]
+kind = "device"
+reference = "reports/aston-camera-cf2ff55.txt"
+revision = "cf2ff553fbdf23ad10c632054105091538adae66"
+command = "idevicediagnostics ioregentry AstonCameraProbe"
+result = "CCI returned 0x0890 with CciResult=0. The TPG stream reached 400 completions. Both IMX890 starts returned -12 before sensor stream_on."
 
 [[area.evidence]]
 kind = "source"
@@ -656,6 +670,11 @@ next_action = ["Check the encrypted image against the kernel, menu and Data dige
 
 [[area.evidence]]
 kind = "source"
+reference = "reports/aston-camera-cf2ff55.txt"
+result = "The locally decrypted cf2ff55 payload kept the previous Data seed and dual-boot menu. Its 176 MiB image digest matched the PJE110 readback and the device booted iOS 27.0.1."
+
+[[area.evidence]]
+kind = "source"
 reference = ".github/workflows/package.yml"
 result = "The encrypted artifact carries the kernel, image and both metadata files. The 8b71cf9 device report identifies the tested payload after the five-second boot menu rewrite."
 
@@ -741,7 +760,7 @@ result = "Implementation and configuration described in this section"
 [[area.evidence]]
 kind = "source"
 reference = "scripts/check-aston-camera-host.py"
-result = "The mock MMIO test checks complete CCI command words, byte order, reset and transfer failures, RAW10 test pattern programming and status structure size."
+result = "The host test checks CCI words, byte order, reset and transfer failures, RAW10 layouts, TPG programming and status size. Mock descriptors exercise split contiguous ranges, twelve allocation and layout faults, cleanup and reuse."
 
 [[area.evidence]]
 kind = "source"

@@ -1,0 +1,30 @@
+OnePlus Ace 3 PJE110, iOS 27.0.1 (24A446), 2026-12-12
+Revision cf2ff553fbdf23ad10c632054105091538adae66
+Payload SHA-256 47333081720f73bc87b21aca8a529b07a76d19320ebc9e93b7f05a6ec50a98ba
+Build 48936705567, encrypted artifact verified and decrypted locally.
+The installed 176 MiB image matched the complete readback and kept the
+8b71cf9 Data seed and boot menu. USB reported iOS 27.0.1 on slot B.
+
+USB diagnostics, idevicediagnostics ioregentry AstonCameraProbe
+ProbeStage=5 ChipID=0x0890 CciHwVersion=0x10070000 Pll0Ok=1
+NativeCciId=0x0890 CciResult=0 CciIrq=0x1 SmmuOk=1 Csiphy2Ver=0x40010000
+TpgFrames=1 TpgNonZero=2272 TpgHash=0xc5e73ed0 ServiceState=1 CleanupComplete=true
+
+USB viewfinder, GET /api/camera/status
+service_open=1 table_present=true
+POST /api/camera/start?mode=tpg, status polls, GET /api/camera/frame.jpg, POST /api/camera/stop
+Frame count 129, 265, 395, then 400 at stop. All three 640x480 test frames
+showed stationary color bars. Each JPEG was 4143 bytes with SHA-256
+f761b919dc0598734fd694a3856ebc32f750c22876d509e6b4d9586993cad5e8.
+
+POST /api/camera/start?mode=imx890, POST /api/camera/stop, GET /api/camera/status
+Two attempts returned step=start_stream rc=-536870212 last_err=-12.
+Both stopped with stream_active=0. The retained 640x480 size, 400 frames and
+hash 0xc5e73ed0 were from the TPG. No sensor frame was received or saved.
+
+Diagnostic codes for the next build
+PreviewBufferResult reports the early attempt. BufferCapacity is bytes per buffer.
+For the first buffer, -120 allocation, -121 prepare, -122 virtual address,
+-123 physical segment, -124 VFE alignment or range, -125 physical gap.
+The second buffer uses -130 through -135 in the same order.
+Runtime last_err also distinguishes -102 SMMU lock and -103 capture worker.
