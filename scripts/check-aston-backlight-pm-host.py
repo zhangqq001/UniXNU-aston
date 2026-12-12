@@ -772,6 +772,7 @@ void sheng_gpu_power_probe(void) {}
 void sheng_wifi_probe(void) {}
 void sheng_bluetooth_probe(void) {}
 void sheng_usb_probe(void) {}
+void sheng_software_aes_probe(void) {}
 void sheng_adsp_probe(void) {}
 void sheng_battery_probe(void) {}
 void sheng_audio_probe(void) {}
