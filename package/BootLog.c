@@ -103,6 +103,7 @@ extern volatile uint32_t armcpu_idle_stats[8][16] __attribute__((weak_import));
 // The display path survey (AstonDisplaySurvey.cpp, aston-dpu=1).
 extern volatile int32_t aston_dpu_survey[16] __attribute__((weak_import));
 extern volatile int32_t aston_camera_probe_stats[24] __attribute__((weak_import));
+extern volatile int sheng_software_aes_state __attribute__((weak_import));
 extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
 extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
 extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
@@ -580,9 +581,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              aston_camera_probe_stats[23], aston_camera_probe_stats[4]);
     at = put(out, at, cap, row, sizeof row);
   }
-  if (&native_aes_fairplay_key_uses || &native_vmm_hide_hits) {
+  if (&sheng_software_aes_state || &native_aes_fairplay_key_uses || &native_vmm_hide_hits) {
     char row[160];
-    snprintf(row, sizeof row, "[aston-appleid] fp0x899=%u unsup=%u last=%x vmmh=%u",
+    snprintf(row, sizeof row, "[aston-appleid] aes=%d fp0x899=%u unsup=%u last=%x vmmh=%u",
+             &sheng_software_aes_state ? (int)sheng_software_aes_state : -99,
              &native_aes_fairplay_key_uses ? (unsigned)native_aes_fairplay_key_uses : 0u,
              &native_aes_unsupported_key ? (unsigned)native_aes_unsupported_key : 0u,
              &native_aes_last_unsupported_selector ? (unsigned)native_aes_last_unsupported_selector : 0u,

@@ -512,6 +512,7 @@ extern void sheng_gpu_power_probe(void);
 extern void sheng_wifi_probe(void) __attribute__((weak_import));  // absent without ASTON_WIFI=1
 extern void sheng_bluetooth_probe(void) __attribute__((weak_import));
 extern void sheng_usb_probe(void) __attribute__((weak_import));
+extern void sheng_software_aes_probe(void) __attribute__((weak_import));
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
@@ -538,6 +539,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_wifi_probe) sheng_wifi_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
     if (sheng_usb_probe) sheng_usb_probe();
+    if (sheng_software_aes_probe) sheng_software_aes_probe();
     sheng_adsp_probe();
     sheng_battery_probe();
     sheng_audio_probe();
