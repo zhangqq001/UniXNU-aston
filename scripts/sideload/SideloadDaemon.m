@@ -659,12 +659,17 @@ static NSDictionary *sl_read_camera_probe(void) {
         @"Mclk2Branch", @"RpmhVotes", @"Mm0Mm1Before",
         @"CciHwVersion", @"AxiClks", @"CleanupComplete",
         @"Pll0Ok", @"NativeCciId", @"CciResult", @"CciIrq", @"SmmuOk", @"Csiphy2Ver",
+        @"PreviewBufferResult", @"BufferCapacity",
         @"TpgFrames", @"TpgNonZero", @"TpgHash", @"ServiceState",
     ];
     for (NSString *k in keys) {
         id v = rawProps[k];
         if ([v isKindOfClass:[NSNumber class]] || [v isKindOfClass:[NSString class]]) {
-            out[k] = v;
+            if ([k isEqualToString:@"PreviewBufferResult"] && [v isKindOfClass:[NSNumber class]]) {
+                out[k] = @((int32_t)[v unsignedIntValue]);
+            } else {
+                out[k] = v;
+            }
         }
     }
     return out;

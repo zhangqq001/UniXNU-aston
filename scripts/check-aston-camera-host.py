@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the board's CCI queue and TPG1031 register programming with mock MMIO."""
+"""Exercise CCI, TPG1031 and camera DMA setup with mock MMIO and descriptors."""
 import os
 from pathlib import Path
 import subprocess
@@ -17,6 +17,7 @@ def section(first, after):
 code = r"""
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <vector>
 #include "AstonCameraAbi.h"
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
@@ -56,7 +57,82 @@ struct TestPipeline {
     Mmio tpg;
 """ + section("    void startTpg13(", "    void startCsiphy2Cphy(") + r"""
 };
+
+using addr64_t = uint64_t;
+using IOOptionBits = unsigned;
+constexpr unsigned kernel_task = 1, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 4,
+                   kIOMemoryMapperNone = 8, kIOReturnSuccess = 0;
+struct IOBufferMemoryDescriptor {
+    static inline int calls = 0, failCall = 0, fault = 0, live = 0, prepared = 0;
+    uint32_t size;
+    int failure;
+    bool wired = false;
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(unsigned task, unsigned options,
+                                                           uint32_t bytes, uint64_t mask) {
+        assert(task == kernel_task && options == 15 && mask == 0xfffffff000ULL);
+        assert(!(bytes & 4095u));
+        const int f = ++calls == failCall ? fault : 0;
+        if (f == 120) return nullptr;
+        ++live;
+        return new IOBufferMemoryDescriptor{bytes, f};
+    }
+    int prepare() {
+        if (failure == 121) return -1;
+        wired = true;
+        ++prepared;
+        return 0;
+    }
+    void complete() { assert(wired); wired = false; --prepared; }
+    void release() { assert(!wired); --live; delete this; }
+    void *getBytesNoCopy() { return failure == 122 ? nullptr : this; }
+    uint64_t getPhysicalSegment(uint32_t off, addr64_t *len, unsigned options) {
+        assert(wired && options == kIOMemoryMapperNone && off < size);
+        *len = size - off > (1u << 20) ? (1u << 20) : size - off;
+        if (failure == 123) *len = 0;
+        if (failure == 124) return (1ULL << 40) - 4096;
+        return 0x120000000ULL + off + (failure == 125 && off ? 4096 : 0);
+    }
+};
+template <class T> using OSSharedPtr = std::shared_ptr<T>;
+static void OSNoRetain(IOBufferMemoryDescriptor *p) { p->release(); }
+""" + section("constexpr uint32_t kPreviewBytes", "struct RuntimeEngine {") + r"""
+struct TestBuffers {
+""" + section("    OSSharedPtr<IOBufferMemoryDescriptor> bufs", "    bool powered =") + section(
+    "    int ensureBuffers(", "    void fillStatus(") + r"""
+    ~TestBuffers() { for (auto &b : bufs) if (b) b->complete(); }
+};
+
+void testBuffers() {
+    using Mem = IOBufferMemoryDescriptor;
+    AstonCamStartReq sensor{1,4096,3072,0x2b,10,5120,kPreviewBytes,0x2e};
+    AstonCamStartReq tpg{0,640,480,0x2b,10,800,384000,0};
+    assert(cameraLayoutValid(sensor) && cameraLayoutValid(tpg));
+    sensor.frame_bytes = tpg.frame_bytes;
+    assert(!cameraLayoutValid(sensor));
+    tpg.stride = 0xffffffffu;
+    assert(!cameraLayoutValid(tpg));
+    TestBuffers b;
+    assert(b.ensureBuffers(0) == -22 && b.ensureBuffers(0xffffffffu) == -22);
+    assert(b.ensureBuffers(384000) == 0 && b.bufCapBytes == 385024);
+    auto *old = b.bufs[0].get();
+    for (int index = 0; index < 2; ++index) {
+        for (int failure = 120; failure <= 125; ++failure) {
+            Mem::failCall = Mem::calls + index + 1;
+            Mem::fault = failure;
+            assert(b.ensureBuffers(kPreviewBytes) == -failure - index * 10);
+            assert(Mem::live == 2 && Mem::prepared == 2);
+            assert(b.bufs[0].get() == old && b.ensureBuffers(384000) == 0);
+        }
+    }
+    assert(b.ensureBuffers(kPreviewBytes) == 0 && b.bufCapBytes == 15728640u);
+    assert(b.bufPhys[0] == 0x120000000ULL && Mem::prepared == 2 && Mem::live == 2);
+    const int calls = Mem::calls;
+    assert(b.ensureBuffers(384000) == 0 && b.ensureBuffers(kPreviewBytes) == 0);
+    assert(Mem::calls == calls);
+}
 int main() {
+    testBuffers();
+    assert(!IOBufferMemoryDescriptor::live && !IOBufferMemoryDescriptor::prepared);
     HardwareCci c;
     uint32_t ver = 0;
     uint16_t chip = 0;
@@ -99,4 +175,4 @@ with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
                     "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI read/write, failure diagnostics, TPG1031 bars and status ABI OK")
+print("Aston CCI, TPG1031, RAW10 layouts, DMA reuse, 12 buffer failures and status ABI OK")

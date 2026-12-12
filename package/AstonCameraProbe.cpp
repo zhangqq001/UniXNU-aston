@@ -962,7 +962,7 @@ struct CamssPipeline {
     int configureSmmu(uint64_t dmaPa, uint64_t bytes) {
         if (!smmu.base) return -5;
         AppsSmmuLock lock;
-        if (!lock.ready()) return -12;
+        if (!lock.ready()) return -102;
         struct smmu_io io = {&smmu, smmuRd, smmuWr};
         const uint16_t sids[2] = {kSmmuSidIfe0, kSmmuSidIfe1};
         for (uint16_t sid : sids) {
@@ -1135,6 +1135,39 @@ struct CamssPipeline {
     }
 };
 
+constexpr uint32_t kPreviewBytes = 5120u * 3072u;
+static_assert(kPreviewBytes <= ASTON_CAM_MAX_FRAME_BYTES, "IMX890 RAW10 frame");
+
+// Only the two RAW10 layouts programmed by the current sensor table and TPG
+// may drive the VFE. Never size DMA from an independent user byte count.
+bool cameraLayoutValid(const AstonCamStartReq &req) {
+    if (req.mode > ASTON_CAM_MODE_IMX890 || req.dt != 0x2bu || req.bpp != 10u) return false;
+    const bool preview = req.mode == ASTON_CAM_MODE_IMX890;
+    return req.width == (preview ? 4096u : 640u)
+        && req.height == (preview ? 3072u : 480u)
+        && req.stride == (preview ? 5120u : 800u)
+        && req.frame_bytes == req.stride * req.height;
+}
+
+// The VFE takes one 40-bit physical base per frame, in units of 256 bytes.
+// IOKit can describe a contiguous allocation in multiple page lists.
+int cameraDmaBase(IOBufferMemoryDescriptor *mem, uint32_t bytes, uint64_t &base) {
+    constexpr uint64_t limit = 1ULL << 40;
+    for (uint32_t offset = 0; offset < bytes;) {
+        addr64_t length = 0;
+        const uint64_t pa = mem->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+        if (!pa || !length || length > bytes - offset) return -123;
+        if (!offset) {
+            if ((pa & 255u) || pa > limit - bytes) return -124;
+            base = pa;
+        } else if (pa != base + offset) {
+            return -125;
+        }
+        offset += static_cast<uint32_t>(length);
+    }
+    return 0;
+}
+
 struct RuntimeEngine {
     IOLock *lock = nullptr;
     SensorPower power;
@@ -1144,6 +1177,7 @@ struct RuntimeEngine {
     uint8_t *bufVirt[2] = {nullptr, nullptr};
     uint64_t bufPhys[2] = {0, 0};
     uint32_t bufCapBytes = 0;
+    int bootBufferResult = 0;
 
     bool powered = false;
     bool streaming = false;
@@ -1162,42 +1196,48 @@ struct RuntimeEngine {
     uint32_t bootTpgFrames = 0, bootTpgNonZero = 0, bootTpgHash = 0;
     bool bootPll0Ok = false, bootSmmuOk = false;
 
-    bool ensureBuffers(uint32_t bytes) {
+    int ensureBuffers(uint32_t bytes) {
+        if (!bytes || bytes > ASTON_CAM_MAX_FRAME_BYTES) return -22;
         const uint32_t aligned = (bytes + 4095u) & ~4095u;
-        if (!aligned || aligned > ASTON_CAM_MAX_FRAME_BYTES) return false;
-        if (bufs[0] && bufs[1] && bufCapBytes >= aligned) return true;
+        if (bufs[0] && bufs[1] && bufCapBytes >= aligned) return 0;
+
+        // Keep the working TPG pair until both preview buffers are ready.
+        IOBufferMemoryDescriptor *pending[2] = {};
+        uint64_t phys[2] = {};
+        uint8_t *virt[2] = {};
         for (int i = 0; i < 2; ++i) {
-            bufVirt[i] = nullptr;
-            bufPhys[i] = 0;
-            bufs[i].reset();
-        }
-        bufCapBytes = 0;
-        for (int i = 0; i < 2; ++i) {
-            auto *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task,
-                static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-                aligned,
-                0xfffffff000ULL);
-            if (!mem || mem->prepare() != kIOReturnSuccess) {
-                if (mem) mem->release();
-                return false;
-            }
-            addr64_t segLen = 0;
-            const addr64_t pa = mem->getPhysicalSegment(0, &segLen);
-            uint8_t *va = static_cast<uint8_t *>(mem->getBytesNoCopy());
-            if (!pa || !va || segLen < aligned) {
-                mem->complete();
+            const IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut)
+                                       | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous)
+                                       | static_cast<IOOptionBits>(kIOMemoryMapperNone);
+            auto *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, options, aligned, 0xfffffff000ULL);
+            int rc = 0;
+            if (!mem) {
+                rc = -120;
+            } else if (mem->prepare() != kIOReturnSuccess) {
                 mem->release();
-                return false;
+                rc = -121;
+            } else {
+                pending[i] = mem;
+                virt[i] = static_cast<uint8_t *>(mem->getBytesNoCopy());
+                rc = virt[i] ? cameraDmaBase(mem, aligned, phys[i]) : -122;
             }
-            memset(va, 0, aligned);
-            cacheRange(va, aligned, 1);
-            bufs[i] = OSSharedPtr<IOBufferMemoryDescriptor>(mem, OSNoRetain);
-            bufVirt[i] = va;
-            bufPhys[i] = pa;
+            if (rc) {
+                for (auto *p : pending) {
+                    if (!p) continue;
+                    p->complete();
+                    p->release();
+                }
+                return rc - i * 10;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (bufs[i]) bufs[i]->complete();
+            bufs[i] = OSSharedPtr<IOBufferMemoryDescriptor>(pending[i], OSNoRetain);
+            bufVirt[i] = virt[i];
+            bufPhys[i] = phys[i];
         }
         bufCapBytes = aligned;
-        return true;
+        return 0;
     }
 
     void fillStatus(AstonCamStatus *out) const {
@@ -1325,7 +1365,7 @@ int identifyAndSelfTest() {
             aston_camera_probe_stats[19] = static_cast<int32_t>(gEngine.bootCsiphyVer);
 
             constexpr uint32_t kTestW = 640, kTestH = 480, kTestStride = 800, kTestBytes = kTestStride * kTestH;
-            if (gEngine.ensureBuffers(kTestBytes)) {
+            if (gEngine.ensureBuffers(kTestBytes) == 0) {
                 memset(gEngine.bufVirt[0], 0xa5, kTestBytes);
                 cacheRange(gEngine.bufVirt[0], kTestBytes, 1);
                 const int smmuRc = gEngine.camss.configureSmmu(gEngine.bufPhys[0], gEngine.bufCapBytes);
@@ -1393,6 +1433,8 @@ void publishResult() {
         report->setProperty("NativeCciId", static_cast<uint32_t>(aston_camera_probe_stats[17]), 32);
         report->setProperty("CciResult", static_cast<uint32_t>(gEngine.bootCciResult), 32);
         report->setProperty("CciIrq", gEngine.bootCciIrq, 32);
+        report->setProperty("PreviewBufferResult", static_cast<uint32_t>(gEngine.bootBufferResult), 32);
+        report->setProperty("BufferCapacity", gEngine.bufCapBytes, 32);
         report->setProperty("SmmuOk", static_cast<uint32_t>(aston_camera_probe_stats[18]), 32);
         report->setProperty("Csiphy2Ver", static_cast<uint32_t>(aston_camera_probe_stats[19]), 32);
         report->setProperty("TpgFrames", static_cast<uint32_t>(aston_camera_probe_stats[20]), 32);
@@ -1415,6 +1457,10 @@ bool publishCameraService() {
 }
 
 void run(void *, wait_result_t) {
+    // Reserve before userspace fragments physical RAM. No sensor or clock
+    // access until the normal rail-settling delay has elapsed.
+    gEngine.bootBufferResult = gEngine.ensureBuffers(kPreviewBytes);
+    IOLog("[aston-camera] preview buffers rc=%d bytes=%u\n", gEngine.bootBufferResult, gEngine.bufCapBytes);
     IOSleep(8000);
     gEngine.lock = IOLockAlloc();
     const int result = identifyAndSelfTest();
@@ -1442,7 +1488,7 @@ void run(void *, wait_result_t) {
 extern "C" IOBufferMemoryDescriptor *aston_camera_memory(uint32_t type) {
     if (!gEngine.lock || type > 1) return nullptr;
     IOLockLock(gEngine.lock);
-    IOBufferMemoryDescriptor *m = gEngine.bufs[type].get();
+    IOBufferMemoryDescriptor *m = gEngine.streaming ? gEngine.bufs[type].get() : nullptr;
     if (m) m->retain();
     IOLockUnlock(gEngine.lock);
     return m;
@@ -1459,11 +1505,15 @@ extern "C" int aston_camera_get_status(AstonCamStatus *out) {
 extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
     if (!out || !gEngine.lock || mode > ASTON_CAM_MODE_IMX890) return -22;
     IOLockLock(gEngine.lock);
-    if (gEngine.streaming) {
+    if (gEngine.streaming || gEngine.workerRunning) {
         gEngine.fillStatus(out);
         IOLockUnlock(gEngine.lock);
         return -16;
     }
+    // Never attribute a previous TPG frame to a failed sensor start.
+    gEngine.latestSeq = gEngine.latestHash = gEngine.csidIrqLast = 0;
+    gEngine.lastGrabbedSeq = gEngine.latestNonZero = 0;
+    gEngine.width = gEngine.height = gEngine.stride = gEngine.frameBytes = 0;
     if (gEngine.powered) {
         (void)gEngine.power.stop();
         gEngine.powered = false;
@@ -1538,30 +1588,34 @@ extern "C" int aston_camera_cci_read16(uint16_t reg, uint16_t *val_out) {
 
 extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamStatus *out) {
     if (!req || !out || !gEngine.lock) return -22;
-    if (!req->width || !req->height || !req->stride || !req->frame_bytes
-        || req->frame_bytes > ASTON_CAM_MAX_FRAME_BYTES
-        || req->mode > ASTON_CAM_MODE_IMX890) return -22;
-
     IOLockLock(gEngine.lock);
     if (!gEngine.powered) {
         gEngine.fillStatus(out);
         IOLockUnlock(gEngine.lock);
         return -19;
     }
-    if (gEngine.streaming) {
+    if (gEngine.streaming || gEngine.workerRunning) {
         gEngine.fillStatus(out);
         IOLockUnlock(gEngine.lock);
         return -16;
     }
-    if (!gEngine.ensureBuffers(req->frame_bytes)) {
-        gEngine.lastErr = static_cast<uint32_t>(-12);
+    if (req->mode != gEngine.mode || !cameraLayoutValid(*req)) {
+        gEngine.lastErr = static_cast<uint32_t>(-22);
         gEngine.fillStatus(out);
         IOLockUnlock(gEngine.lock);
-        return -12;
+        return -22;
+    }
+    const int bufferRc = gEngine.ensureBuffers(req->frame_bytes);
+    if (bufferRc) {
+        gEngine.lastErr = static_cast<uint32_t>(bufferRc);
+        gEngine.fillStatus(out);
+        IOLockUnlock(gEngine.lock);
+        return bufferRc;
     }
     for (int i = 0; i < 2; ++i) {
-        memset(gEngine.bufVirt[i], 0, req->frame_bytes);
-        cacheRange(gEngine.bufVirt[i], req->frame_bytes, 1);
+        // Userspace maps the entire descriptor, even for the smaller TPG.
+        memset(gEngine.bufVirt[i], 0, gEngine.bufCapBytes);
+        cacheRange(gEngine.bufVirt[i], gEngine.bufCapBytes, 1);
         const int smmuRc = gEngine.camss.configureSmmu(gEngine.bufPhys[i], gEngine.bufCapBytes);
         if (smmuRc != 0) {
             gEngine.lastErr = static_cast<uint32_t>(smmuRc);
@@ -1608,10 +1662,10 @@ extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamSt
         gEngine.camss.stopCsiphy2();
         gEngine.camss.stopCsid();
         gEngine.camss.stopVfe();
-        gEngine.lastErr = static_cast<uint32_t>(-12);
+        gEngine.lastErr = static_cast<uint32_t>(-103);
         gEngine.fillStatus(out);
         IOLockUnlock(gEngine.lock);
-        return -12;
+        return -103;
     }
 
     gEngine.lastErr = 0;
