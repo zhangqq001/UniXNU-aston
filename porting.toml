@@ -461,6 +461,11 @@ limits = ["Inherited sheng implementation notes below are reference material, no
 next_action = ["Boot the image with the 64 MiB window and check the wifi-log rows past core start: WMI ready, mac80211 registration, scanning, association, DHCP and traffic."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/build-wifi-userspace.py"
+result = "The runtime stages a separately signed camera provider. It requests frames over a root-only local socket and shares no service port with the Wi-Fi supplicant."
+
+[[area.evidence]]
 kind = "host"
 reference = "https://github.com/UniXNU/UniXNU-sheng/blob/689400177f93219a38bd7cf5ae2e9f5782adc594/reports/ipados27-wifi-mainline-migration.md"
 command = "python3 scripts/check-wifi-association.py"
@@ -520,13 +525,15 @@ result = "Reference sheng observation, not aston verification: Playback and reco
 
 [[area]]
 id = "camera"
-status = "planned"
+status = "implemented"
 components = []
-paths = ["package/*Camera*", "package/BootWatchdogPolicy.c", "package/BootLog.c", "package/LegacyDisplayProbe.cpp", "scripts/*camera*", "scripts/build-gop-legacy-display-27.py", "scripts/check-aston-board-objects.py", "scripts/sideload/SideloadCore.c", "scripts/sideload/SideloadDaemon.m", "scripts/check-aston-sideload-host.py"]
+paths = ["package/*Camera*", "scripts/sideload/AstonCamera*", "scripts/build-wifi-userspace.py", "package/BootWatchdogPolicy.c", "package/BootLog.c", "package/LegacyDisplayProbe.cpp", "scripts/*camera*", "scripts/build-gop-legacy-display-27.py", "scripts/check-aston-board-objects.py", "scripts/sideload/SideloadCore.c", "scripts/sideload/SideloadDaemon.m", "scripts/check-aston-sideload-host.py"]
 inputs = ["PJE110 camera wiring from the live Android FDT, module configuration from the installed camera HAL, and SM8550 CAMSS register and clock definitions.", "The XNU port needs sensor power and CCI control, CSIPHY and CSID, VFE raw capture with DMA, and a capture provider compatible with iOS 27.0.1."]
-configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The XNU image disables com.apple.cameracaptured through sheng-disable-jobs in PE_builtin_boot_args."]
+configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The default policy permits com.apple.cameracaptured. The separate org.unixnu.camera job publishes three CMIO sources. Install each locally extracted mode via the loopback table endpoint."]
 procedure = ["Match the Android probe and streaming logs to the FDT, then use scripts/extract-aston-camera-mode.py with the installed module to export the power sequence and preview register table.", "Bring up one raw stream through CAMSS and check frame sizes, timestamps and DMA completion before connecting the iOS capture provider."]
 findings = [
+    "On b9304e7 the boot reservation returned two 15728640-byte buffers. IMX890 produced 4096 by 3072 RAW10 on both sides of a TPG run. The second run produced 24 distinct 1024 by 768 JPEGs over USB in 2.756 seconds, and stop cleared stream_active.",
+    "The Android camera reports a 0.6x minimum. IMX355 preview uses mode 0 at 3264 by 2448 RAW10, CSIPHY3 D-PHY and four lanes. Front S5K3P9 uses mode 1 and CSIPHY1. Both use CCI master 1 on their respective controllers.",
     "The live Android FDT enables four sensor slots. Slots 0 and 1 use CCI0 at 0x0ac15000, masters 0 and 1 and CSIPHY indices 2 and 3. Slots 2 and 3 use CCI1 at 0x0ac16000, masters 0 and 1 and CSIPHY indices 4 and 1. Each slot requests a 19.2 MHz sensor clock.",
     "Rear wide slot 0 uses GPIO110 for CCI SDA, GPIO111 for SCL, GPIO102 for sensor MCLK, and GPIO117 for sensor reset.",
     "The Android driver confirmed IMX890 in slot 0 at 7-bit address 0x1a with chip ID 0x0890. In 1x preview it used CSIPHY2 C-PHY with lane assignment 0x210 and IFE2. Mode 1 reports 4096 by 3072 RAW10 at 30 fps.",
@@ -548,8 +555,20 @@ findings = [
     "The camera worker now tries to reserve the preview pair before the sensor delay. The small TPG pair remains available if reservation fails. Power-on clears stale frame statistics. PreviewBufferResult and BufferCapacity report the boot allocation and per-buffer capacity. Runtime last_err distinguishes allocation, preparation, physical layout, SMMU lock and worker launch failures.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["Hardware CCI and TPG bars work on PJE110. The original -12 did not identify the failing allocation or lock. Early allocation and IMX890 RAW10 capture need device verification. The native Apple camera daemon remains disabled."]
-next_action = ["Read PreviewBufferResult and BufferCapacity before streaming. Check 4096 by 3072, stride 5120, growing frame counts and changing hashes over USB. On failure record last_err and csid_irq_last. Confirm stream_active=0 after stop."]
+limits = ["Front and ultrawide hardware tests are pending. CMIO provider startup, AVFoundation device discovery and stock Camera preview require separate device checks. One sensor can stream at a time."]
+next_action = ["Upload the three digest-matched tables. Verify sensor IDs, changing frames, geometry, switch and stop. Check /api/camera/discover and provider frame counts while using Camera."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-aston-camera-host.py"
+revision = "b08e48f377ed9c90bee4d69c230fb1ab2c19a712"
+command = "python3 scripts/check-aston-camera-host.py"
+result = "Clang and GCC passed simulated CCI0 and CCI1, D-PHY setup, three RAW10 modes, DMA reuse and allocation failures."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/sideload/AstonCameraProvider.m"
+result = "The provider advertises three BGRA streams using per-device UUIDs. A separate AVFoundation discovery probe returns device count and matches without starting capture."
 
 [[area.evidence]]
 kind = "device"
@@ -751,6 +770,11 @@ findings = ["The boot log records APFS Data capacity at mount separately from pe
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["A Data mount capacity row is a boot-time snapshot, not live free-space accounting. No new device log is available."]
 next_action = ["Read [data mount capacity], [data] and sheng-exit records after testing the new image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/sideload/SideloadDaemon.m"
+result = "Camera status reports verified per-sensor tables, CMIO stage, stream owner and discovery results. The USB interface cannot fetch or stop a provider-owned stream."
 
 [[area.evidence]]
 kind = "source"
