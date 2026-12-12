@@ -86,7 +86,7 @@ constexpr uint32_t kCsidTopIrqStatus = 0x07c, kCsidTopIrqMask = 0x080, kCsidTopI
 constexpr uint32_t kCsidBufDoneStatus = 0x08c, kCsidBufDoneMask = 0x090, kCsidBufDoneClear = 0x094;
 constexpr uint32_t kCsidRxIrqStatus = 0x09c, kCsidRxIrqClear = 0x0a4;
 constexpr uint32_t kCsidRdi0IrqStatus = 0x0ec, kCsidRdi0IrqClear = 0x0f4;
-constexpr uint32_t kCsidRxCfg0 = 0x200, kCsidRxCfg1 = 0x204, kCsidTotalPkts = 0x240;
+constexpr uint32_t kCsidRxCfg0 = 0x200, kCsidRxCfg1 = 0x204;
 constexpr uint32_t kCsidRdi0Cfg0 = 0x500, kCsidRdi0Ctrl = 0x504, kCsidRdi0Cfg1 = 0x510;
 constexpr uint32_t kCsidRdi0SubPat = 0x548, kCsidRdi0SubPer = 0x54c;
 

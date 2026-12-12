@@ -5,6 +5,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include "AstonCameraAbi.h"
 
@@ -17,9 +18,7 @@ extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamSt
 extern "C" int aston_camera_grab_frame(uint32_t timeout_ms, AstonCamFrameInfo *out);
 extern "C" int aston_camera_stop_stream(AstonCamStatus *out);
 
-namespace {
-volatile int32_t gCameraServiceState = 0;
-}
+extern "C" { volatile int32_t aston_camera_service_state = 0; }
 
 class AstonCamera : public IOService {
     OSDeclareDefaultStructors(AstonCamera)
@@ -36,12 +35,9 @@ OSDefineMetaClassAndStructors(AstonCamera, IOService)
 
 class AstonCameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AstonCameraUserClient)
-    task_t owner = nullptr;
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
-        if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
-        owner = task;
-        return true;
+        return IOUserClient::initWithTask(task, security, type, properties);
     }
 
     bool start(IOService *provider) override {
@@ -134,14 +130,15 @@ extern "C" void aston_camera_service_start(void) {
     AstonCamera *cam = OSTypeAlloc(AstonCamera);
     if (!cam || !cam->init() || !cam->attach(IOService::getPlatform())) {
         if (cam) cam->release();
-        gCameraServiceState = -1;
+        aston_camera_service_state = -1;
         return;
     }
     if (!cam->start(IOService::getPlatform()) || !cam->startCamera()) {
         cam->detach(IOService::getPlatform());
         cam->release();
-        gCameraServiceState = -2;
+        aston_camera_service_state = -2;
         return;
     }
-    gCameraServiceState = 1;
+    aston_camera_service_state = 1;
+    cam->release();
 }
