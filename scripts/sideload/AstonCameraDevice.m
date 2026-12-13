@@ -61,6 +61,8 @@ static NSString *gAstonUUIDs[3] = {nil, nil, nil};
 static AstonDeviceInitIMP gOrigDeviceInit = NULL;
 static AstonCopyStreamsIMP gOrigCopyStreams = NULL;
 static AstonBackingInitIMP gOrigBackingInit = NULL;
+typedef int32_t (*AstonStreamSetter)(void *, SEL, CFStringRef, __unsafe_unretained id);
+static AstonStreamSetter gSetStreamProperty;
 
 static NSString *aston_sym_str(const char *sym, NSString *fallback) {
     const void *const *ptr = (const void *const *)dlsym(RTLD_DEFAULT, sym);
@@ -148,7 +150,50 @@ static void *aston_device_init_hook(
 
 @interface NSObject (AstonDeviceIDSelector)
 - (NSString *)deviceID;
+- (NSString *)uniqueID;
 @end
+
+// 24A446 assigns handlers for optional ISP outputs even on a single CMIO
+// stream. CMIO accepts PrimaryScaler, IntermediateTap and StillImage but
+// rejects a dictionary containing any of the nine keys below, even when
+// that output is disabled. Preserve all other keys and the actual callbacks.
+static NSDictionary *aston_cmio_outputs(NSDictionary *outputs, BOOL enabled, unsigned *removed) {
+    *removed = 0;
+    if (![outputs isKindOfClass:[NSDictionary class]]) return outputs;
+    NSString *const unsupported[] = {
+        @"SecondaryScaler", @"Raw", @"HueMap", @"ProResRaw", @"StillImageIntermediateTap",
+        @"StillImageQuadra", @"StillImageRaw", @"Depth", @"PointCloud"
+    };
+    NSMutableDictionary *filtered = nil;
+    for (unsigned i = 0; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
+        id value = [outputs objectForKey:unsupported[i]];
+        if (!value) continue;
+        // Do not acknowledge an explicit request to enable an unavailable output.
+        if (enabled && (![value isKindOfClass:[NSNumber class]] || [value boolValue])) continue;
+        if (!filtered) filtered = [outputs mutableCopy];
+        [filtered removeObjectForKey:unsupported[i]];
+        *removed |= 1u << i;
+    }
+    return filtered ? [filtered copy] : outputs;
+}
+
+static int32_t aston_set_stream_property(void *rawSelf, SEL cmd,
+                                         CFStringRef key, __unsafe_unretained id value) {
+    NSString *name = (__bridge NSString *)key;
+    BOOL enabled = [name isEqualToString:@"VideoOutputsEnabled"];
+    if (!enabled && ![name isEqualToString:@"VideoOutputHandlers"])
+        return gSetStreamProperty(rawSelf, cmd, key, value);
+    id stream = (__bridge id)rawSelf;
+    NSInteger role = aston_role_index_for_uuid([stream uniqueID]);
+    if (role < 0) return gSetStreamProperty(rawSelf, cmd, key, value);
+    unsigned removed;
+    NSDictionary *outputs = aston_cmio_outputs(value, enabled, &removed);
+    int32_t rc = gSetStreamProperty(rawSelf, cmd, key, outputs);
+    if (removed || rc)
+        NSLog(@"[AstonCameraDevice] outputs role=%ld enabled=%d omitted=0x%x rc=%d",
+              (long)role, enabled ? 1 : 0, removed, rc);
+    return rc;
+}
 
 static void *aston_copy_streams_hook(
     void *rawSelf, SEL _cmd, __unsafe_unretained id portTypes, int32_t *outErr) {
@@ -271,6 +316,16 @@ static void aston_install_hooks(void) {
                     copyStreamsOK = (gOrigCopyStreams != NULL);
                 }
             }
+
+            Class streamCls = NSClassFromString(@"BWFigCaptureStream");
+            Method setter = class_getInstanceMethod(streamCls, NSSelectorFromString(@"setProperty:value:"));
+            if (setter && method_getNumberOfArguments(setter) == 4 &&
+                method_getTypeEncoding(setter)[0] == 'i' &&
+                class_getInstanceMethod(streamCls, @selector(uniqueID))) {
+                gSetStreamProperty = (AstonStreamSetter)method_getImplementation(setter);
+                if (gSetStreamProperty) method_setImplementation(setter, (IMP)aston_set_stream_property);
+            }
+            NSLog(@"[AstonCameraDevice] CMIO output adapter=%d", gSetStreamProperty != NULL);
 
             Class backingCls = NSClassFromString(@"FigCaptureSourceBacking");
             if (backingCls) {
