@@ -21,6 +21,8 @@ code = r"""
 #include <vector>
 #include "AstonCameraAbi.h"
 #include "AstonCameraSurface.h"
+#include "AstonCameraRecovery.h"
+#include <unistd.h>
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
 static void IOSleep(unsigned) {}
@@ -138,6 +140,21 @@ void testBuffers() {
     assert(Mem::calls == calls);
 }
 int main() {
+    int ends[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    const int32_t expired = static_cast<int32_t>(ASTON_CAMERA_GRAB_TIMEOUT);
+    assert(aston_camera_can_retry(ends[0],expired,0));
+    for (int rc : {0,-19,-12,-28,-60}) assert(!aston_camera_can_retry(ends[0],rc,0));
+    for (unsigned i=1; i<=ASTON_CAMERA_RECOVERY_INTERVAL; ++i)
+        assert(!aston_camera_can_retry(ends[0],expired,i));
+    assert(write(ends[1],"F",1)==1 && !aston_camera_can_retry(ends[0],expired,0));
+    char cmd;
+    assert(read(ends[0],&cmd,1)==1 && cmd=='F');
+    assert(aston_camera_can_retry(ends[0],expired,0));
+    close(ends[1]);
+    assert(!aston_camera_can_retry(ends[0],expired,0));
+    close(ends[0]);
+    assert(!aston_camera_can_retry(-1,expired,0));
     AstonNV12Layout planes = {};
     assert(!aston_nv12_layout(0, 768, &planes));
     assert(!aston_nv12_layout(815, 612, &planes));

@@ -23,6 +23,7 @@
 #include "SideloadCore.h"
 #include "AstonCameraAbi.h"
 #include "AstonCameraPipe.h"
+#include "AstonCameraRecovery.h"
 
 extern char **environ;
 
@@ -981,9 +982,11 @@ static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint3
 
 // gOpQueue owns the single physical stream for the UI and the CMIO provider.
 static BOOL gNativeOwner;
+static unsigned gNativeRestarts;
+static int32_t gNativeGrabError;
 
-static NSDictionary *sl_cam_start_locked(uint32_t camMode) {
-    if (gNativeOwner || gCamMapAddr[0]) return @{@"ok": @NO, @"step": @"busy"};
+static NSDictionary *sl_cam_start_locked(uint32_t camMode, BOOL resumingNativeStream) {
+    if (gNativeOwner != resumingNativeStream || gCamMapAddr[0]) return @{@"ok": @NO, @"step": @"busy"};
     NSString *modeStr = sl_cam_name(camMode);
     const SlIoKit *ik = sl_iokit();
     int32_t rc = sl_cam_ensure_open_locked();
@@ -1100,11 +1103,16 @@ static void sl_cam_serve_provider(int fd) {
         mode == 0 || mode >= ASTON_CAM_MODE_COUNT) return;
     __block BOOL started = NO;
     dispatch_sync(gOpQueue, ^{
-        started = [sl_cam_start_locked(mode)[@"ok"] boolValue];
-        if (started) gNativeOwner = YES;
+        started = [sl_cam_start_locked(mode, NO)[@"ok"] boolValue];
+        if (started) {
+            gNativeOwner = YES;
+            gNativeRestarts = 0;
+            gNativeGrabError = 0;
+        }
     });
     if (!started) return;
     uint8_t cmd;
+    __block unsigned cooldown = 0;
     if (sl_write_all(fd, &mode, 1)) {
         while (read(fd, &cmd, 1) == 1 && cmd == ASTON_FRAME_REQUEST) {
             @autoreleasepool {
@@ -1113,8 +1121,24 @@ static void sl_cam_serve_provider(int fd) {
                     AstonCamFrameInfo fi = {0};
                     int32_t rc = 0;
                     frame = sl_cam_frame_locked(0, YES, &fi, &rc);
+                    if (frame.length) return;
+                    gNativeGrabError = rc;
+                    if (!gNativeOwner || gCamModeActive != mode || !aston_camera_can_retry(fd, rc, cooldown)) return;
+
+                    // Keep ownership throughout this single serial queue operation.
+                    // Never submit the old buffer, even if the new stream fails.
+                    (void)sl_cam_stop_locked();
+                    if (!aston_camera_peer_waiting(fd)) return;
+                    ++gNativeRestarts;
+                    cooldown = ASTON_CAMERA_RECOVERY_INTERVAL;
+                    BOOL resumed = [sl_cam_start_locked(mode, YES)[@"ok"] boolValue];
+                    if (!resumed || !aston_camera_peer_waiting(fd)) return;
+                    AstonCamFrameInfo fresh = {0};
+                    frame = sl_cam_frame_locked(0, YES, &fresh, &rc);
+                    if (!frame.length) gNativeGrabError = rc;
                 });
                 if (!frame.length || !sl_write_all(fd, frame.bytes, frame.length)) break;
+                if (cooldown) --cooldown;
             }
         }
     }
@@ -1404,6 +1428,8 @@ static void sl_handle_client(int fd) {
                 @"table_present": @(tbl),
                 @"tables": tables,
                 @"native_owner": @(gNativeOwner),
+                @"native_restarts": @(gNativeRestarts),
+                @"native_last_grab_error": @(gNativeGrabError),
                 @"provider": sl_cam_report(ASTON_PROVIDER_STATUS),
                 @"discovery": sl_cam_report(ASTON_DISCOVERY_STATUS),
                 @"sensor": sl_cam_name(st.stream_mode) ?: @"unknown",
@@ -1463,7 +1489,7 @@ static void sl_handle_client(int fd) {
         }
         __block NSDictionary *res = nil;
         dispatch_sync(gOpQueue, ^{
-            res = sl_cam_start_locked(camMode);
+            res = sl_cam_start_locked(camMode, NO);
         });
         sl_send_json_obj(fd, [res[@"ok"] boolValue] ? 200 : 500,
                          [res[@"ok"] boolValue] ? "OK" : "Internal Server Error", res);
