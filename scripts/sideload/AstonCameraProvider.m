@@ -31,6 +31,7 @@
 - (void)setActiveFormatIndex:(NSNumber *)index;
 - (NSNumber *)activeFormatIndex;
 - (void)setFrameDuration:(NSDictionary *)time;
+- (NSDictionary *)frameDuration;
 + (id)propertyStateWithValue:(id)value;
 - (void)setPropertyState:(id)state forProperty:(NSString *)property;
 @end
@@ -50,6 +51,17 @@ static NSString *symbol(const char *key) {
     return ptr ? *ptr : nil;
 }
 
+static NSString *fourcc_str(FourCharCode code) {
+    char c[5] = {
+        (char)((code >> 24) & 0xff),
+        (char)((code >> 16) & 0xff),
+        (char)((code >> 8) & 0xff),
+        (char)(code & 0xff),
+        0,
+    };
+    return [NSString stringWithUTF8String:c] ?: @"????";
+}
+
 // Run as a separate, short-lived process. Device discovery never opens a stream.
 static int discover(void) {
     alarm(12);
@@ -66,8 +78,21 @@ static int discover(void) {
     for (AVCaptureDevice *dev in devices) {
         NSString *uid = dev.uniqueID ?: @"";
         NSString *dtype = dev.deviceType ?: @"";
-        [roles addObject:@{@"uniqueID":uid, @"name":dev.localizedName ?: @"",
-                           @"position":@(dev.position), @"type":dtype, @"formats":@(dev.formats.count)}];
+        NSMutableOrderedSet *subs = [NSMutableOrderedSet orderedSet];
+        for (AVCaptureDeviceFormat *fmt in dev.formats) {
+            if (fmt.formatDescription) {
+                [subs addObject:fourcc_str(CMFormatDescriptionGetMediaSubType(fmt.formatDescription))];
+            }
+        }
+        [roles addObject:@{
+            @"uniqueID":uid,
+            @"name":dev.localizedName ?: @"",
+            @"position":@(dev.position),
+            @"type":dtype,
+            @"formats":@(dev.formats.count),
+            @"subtypes":subs.array ?: @[],
+            @"photoPreset":@([dev supportsAVCaptureSessionPreset:AVCaptureSessionPresetPhoto]),
+        }];
         if (dev.position == AVCaptureDevicePositionBack && [dtype isEqual:AVCaptureDeviceTypeBuiltInWideAngleCamera]) {
             [found addObject:@{@"mode":@(ASTON_CAM_MODE_IMX890), @"role":@"builtin-wide",
                                @"position":@(dev.position), @"type":dtype, @"uniqueID":uid}];
@@ -108,7 +133,13 @@ static void property(NSObject *target, const char *name, id value) {
     }
 }
 
-static CMTime duration(void) { return CMTimeMake(1, 10); }
+static CMTime min_duration(void) { return CMTimeMake(1, 30); }
+static CMTime max_duration(void) { return CMTimeMake(1, 1); }
+static CMTime delivery_duration(void) { return CMTimeMake(1, 10); }
+
+static inline uint8_t clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
 
 @interface CameraSource : NSObject
 @property(nonatomic, strong) NSMutableArray *sources;
@@ -152,28 +183,95 @@ static CMTime duration(void) { return CMTimeMake(1, 10); }
 }
 @end
 
-static BOOL receivePixels(int fd, CVPixelBufferRef pixels) {
+static BOOL readExactBytes(int fd, uint8_t *dst, size_t total) {
+    size_t offset = 0;
+    while (offset < total) {
+        ssize_t n = read(fd, dst + offset, total - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return NO;
+        offset += (size_t)n;
+    }
+    return YES;
+}
+
+static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
+                                CVPixelBufferRef pixels, BOOL videoRange) {
+    size_t w = CVPixelBufferGetWidth(pixels);
+    size_t h = CVPixelBufferGetHeight(pixels);
+    size_t needed = w * h * 4;
+    if (!bgraScratch || scratchLen < needed || (w & 1) || (h & 1)) return NO;
+
     const uint8_t request = ASTON_FRAME_REQUEST;
-    if (write(fd, &request, 1) != 1 || CVPixelBufferLockBaseAddress(pixels, 0)) return NO;
-    size_t width = CVPixelBufferGetWidth(pixels) * 4;
-    size_t stride = CVPixelBufferGetBytesPerRow(pixels);
-    uint8_t *base = CVPixelBufferGetBaseAddress(pixels);
-    BOOL ok = base && stride >= width;
-    for (size_t y = 0; ok && y < CVPixelBufferGetHeight(pixels); ++y) {
-        size_t offset = 0;
-        while (offset < width) {
-            ssize_t n = read(fd, base + y * stride + offset, width - offset);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { ok = NO; break; }
-            offset += (size_t)n;
+    if (write(fd, &request, 1) != 1 || !readExactBytes(fd, bgraScratch, needed)) return NO;
+    if (CVPixelBufferLockBaseAddress(pixels, 0)) return NO;
+
+    uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixels, 0);
+    uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
+    size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0);
+    size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1);
+    BOOL ok = (CVPixelBufferGetPlaneCount(pixels) >= 2 &&
+               yBase != NULL && uvBase != NULL && yStride >= w && uvStride >= w);
+
+    if (ok) {
+        const size_t srcStride = w * 4;
+        for (size_t y = 0; y < h; y += 2) {
+            const uint8_t *s0 = bgraScratch + y * srcStride;
+            const uint8_t *s1 = s0 + srcStride;
+            uint8_t *y0 = yBase + y * yStride;
+            uint8_t *y1 = y0 + yStride;
+            uint8_t *uv = uvBase + (y >> 1) * uvStride;
+
+            if (!videoRange) {
+                for (size_t x = 0; x < w; x += 2) {
+                    const size_t o0 = x * 4, o1 = o0 + 4;
+                    int b00 = s0[o0 + 0], g00 = s0[o0 + 1], r00 = s0[o0 + 2];
+                    int b01 = s0[o1 + 0], g01 = s0[o1 + 1], r01 = s0[o1 + 2];
+                    int b10 = s1[o0 + 0], g10 = s1[o0 + 1], r10 = s1[o0 + 2];
+                    int b11 = s1[o1 + 0], g11 = s1[o1 + 1], r11 = s1[o1 + 2];
+
+                    y0[x]     = clamp_u8((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8);
+                    y0[x + 1] = clamp_u8((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8);
+                    y1[x]     = clamp_u8((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8);
+                    y1[x + 1] = clamp_u8((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8);
+
+                    int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                    int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                    int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+                    uv[x]     = clamp_u8(((-43 * rAvg - 85 * gAvg + 128 * bAvg + 128) >> 8) + 128);
+                    uv[x + 1] = clamp_u8(((128 * rAvg - 107 * gAvg - 21 * bAvg + 128) >> 8) + 128);
+                }
+            } else {
+                for (size_t x = 0; x < w; x += 2) {
+                    const size_t o0 = x * 4, o1 = o0 + 4;
+                    int b00 = s0[o0 + 0], g00 = s0[o0 + 1], r00 = s0[o0 + 2];
+                    int b01 = s0[o1 + 0], g01 = s0[o1 + 1], r01 = s0[o1 + 2];
+                    int b10 = s1[o0 + 0], g10 = s1[o0 + 1], r10 = s1[o0 + 2];
+                    int b11 = s1[o1 + 0], g11 = s1[o1 + 1], r11 = s1[o1 + 2];
+
+                    y0[x]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                    y0[x + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                    y1[x]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                    y1[x + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
+
+                    int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                    int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                    int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
+                    uv[x]     = clamp_u8(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128);
+                    uv[x + 1] = clamp_u8(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128);
+                }
+            }
         }
     }
+
     CVPixelBufferUnlockBaseAddress(pixels, 0);
     return ok;
 }
 
 @interface StreamSource : NSObject {
-    CMVideoFormatDescriptionRef _desc;
+    CMVideoFormatDescriptionRef _desc[2];
+    NSMutableData *_bgraScratch;
+    NSUInteger _activeIndex;
+    CMTime _frameDuration;
     int _fd;
     unsigned _mode, _frames, _clients;
     dispatch_queue_t _worker;
@@ -189,36 +287,80 @@ static BOOL receivePixels(int fd, CVPixelBufferRef pixels) {
     if (!self) return nil;
     _mode = mode;
     _fd = -1;
+    _activeIndex = 0;
+    _frameDuration = min_duration();
     _worker = dispatch_queue_create("org.unixnu.camera.frames", DISPATCH_QUEUE_SERIAL);
     AstonCamStartReq raw;
-    if (!aston_cam_layout(mode, &raw) || mode == 0 ||
-        CMVideoFormatDescriptionCreate(NULL, kCVPixelFormatType_32BGRA, raw.width/4, raw.height/4,
-                                       NULL, &_desc)) return nil;
-    id format = [[NSClassFromString(@"CMIOExtensionStreamFormat") alloc]
-        initWithFormatDescription:_desc maxFrameDuration:duration() minFrameDuration:duration()
-        validFrameDurations:nil];
-    if (!format) return nil;
-    _formats = @[format];
+    if (!aston_cam_layout(mode, &raw) || mode == 0) return nil;
+
+    int32_t w = (int32_t)(raw.width / 4u);
+    int32_t h = (int32_t)(raw.height / 4u);
+    const OSType pixTypes[2] = {
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,   // '420f' (Photo preset on built-in cameras)
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,  // '420v' (Video presets on built-in cameras)
+    };
+    NSMutableArray *list = [NSMutableArray arrayWithCapacity:2];
+    Class fmtCls = NSClassFromString(@"CMIOExtensionStreamFormat");
+    for (unsigned i = 0; i < 2; ++i) {
+        if (CMVideoFormatDescriptionCreate(NULL, pixTypes[i], w, h, NULL, &_desc[i]) || !_desc[i]) {
+            return nil;
+        }
+        id fmt = [[fmtCls alloc] initWithFormatDescription:_desc[i]
+                                          maxFrameDuration:max_duration()
+                                          minFrameDuration:min_duration()
+                                       validFrameDurations:nil];
+        if (!fmt) {
+            fmt = [[fmtCls alloc] initWithFormatDescription:_desc[i]
+                                           maxFrameDuration:delivery_duration()
+                                           minFrameDuration:delivery_duration()
+                                        validFrameDurations:nil];
+        }
+        if (!fmt) return nil;
+        [list addObject:fmt];
+    }
+    _bgraScratch = [NSMutableData dataWithLength:(NSUInteger)w * (NSUInteger)h * 4u];
+    if (!_bgraScratch) return nil;
+    _formats = [list copy];
     return self;
 }
-- (void)dealloc { if (_desc) CFRelease(_desc); }
-- (NSSet *)availableProperties { return keys(@[@"StreamActiveFormatIndex", @"StreamFrameDuration", @"StreamPosition",
-                                            @"StreamDeviceHasWideCamera", @"StreamDeviceHasUltraWideCamera"]); }
+- (void)dealloc {
+    for (unsigned i = 0; i < 2; ++i) {
+        if (_desc[i]) CFRelease(_desc[i]);
+    }
+}
+- (NSSet *)availableProperties {
+    return keys(@[@"StreamActiveFormatIndex", @"StreamFrameDuration", @"StreamPosition",
+                  @"StreamDeviceHasWideCamera", @"StreamDeviceHasUltraWideCamera"]);
+}
 - (id)streamPropertiesForProperties:(NSSet *)props error:(NSError **)error {
     (void)props; (void)error;
     NSObject *result = [[NSClassFromString(@"CMIOExtensionStreamProperties") alloc] initWithDictionary:@{}];
-    [result setActiveFormatIndex:@0];
+    [result setActiveFormatIndex:@(_activeIndex)];
     property(result, "CMIOExtensionPropertyStreamPosition",
              @(_mode == ASTON_CAM_MODE_S5K3P9 ? AVCaptureDevicePositionFront : AVCaptureDevicePositionBack));
     property(result, "CMIOExtensionPropertyStreamDeviceHasWideCamera", @(_mode != ASTON_CAM_MODE_IMX355));
     property(result, "CMIOExtensionPropertyStreamDeviceHasUltraWideCamera", @(_mode == ASTON_CAM_MODE_IMX355));
-    [result setFrameDuration:CFBridgingRelease(CMTimeCopyAsDictionary(duration(), NULL))];
+    [result setFrameDuration:CFBridgingRelease(CMTimeCopyAsDictionary(_frameDuration, NULL))];
     return result;
 }
 - (BOOL)setStreamProperties:(NSObject *)props error:(NSError **)error {
-    if (props.activeFormatIndex.unsignedIntegerValue == 0) return YES;
-    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
-    return NO;
+    NSNumber *idx = [props respondsToSelector:@selector(activeFormatIndex)] ? props.activeFormatIndex : nil;
+    if (idx != nil) {
+        NSUInteger v = idx.unsignedIntegerValue;
+        if (v >= _formats.count) {
+            if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
+            return NO;
+        }
+        _activeIndex = v;
+    }
+    NSDictionary *fdDict = [props respondsToSelector:@selector(frameDuration)] ? props.frameDuration : nil;
+    if ([fdDict isKindOfClass:[NSDictionary class]]) {
+        CMTime t = CMTimeMakeFromDictionary((__bridge CFDictionaryRef)fdDict);
+        if (CMTIME_IS_NUMERIC(t) && t.value > 0 && t.timescale > 0) {
+            _frameDuration = t;
+        }
+    }
+    return YES;
 }
 - (BOOL)authorizedToStartStreamForClient:(NSObject *)client {
     NSString *signer = [client respondsToSelector:@selector(signingID)] ? client.signingID : nil;
@@ -228,22 +370,34 @@ static BOOL receivePixels(int fd, CVPixelBufferRef pixels) {
     return allowed;
 }
 - (BOOL)deliver {
-    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(_desc);
+    NSUInteger idx = _activeIndex < 2 ? _activeIndex : 0;
+    BOOL videoRange = (idx == 1);
+    OSType pixFmt = videoRange
+        ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(_desc[idx]);
     CVPixelBufferRef pixels = NULL;
     NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
-    if (CVPixelBufferCreate(NULL, dims.width, dims.height, kCVPixelFormatType_32BGRA,
-                            (__bridge CFDictionaryRef)attrs, &pixels)) return NO;
+    if (CVPixelBufferCreate(NULL, dims.width, dims.height, pixFmt,
+                            (__bridge CFDictionaryRef)attrs, &pixels) || !pixels) return NO;
     CMSampleBufferRef sample = NULL;
-    if (receivePixels(_fd, pixels)) {
+    if (receiveBiPlanarNV12(_fd, (uint8_t *)_bgraScratch.mutableBytes, _bgraScratch.length,
+                            pixels, videoRange)) {
+        CMVideoFormatDescriptionRef bufDesc = NULL;
+        CMVideoFormatDescriptionRef useDesc = _desc[idx];
+        if (!CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &bufDesc) && bufDesc) {
+            useDesc = bufDesc;
+        }
         CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
-        CMSampleTimingInfo timing = {duration(), now, kCMTimeInvalid};
-        if (!CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, _desc, &timing, &sample)) {
+        CMSampleTimingInfo timing = {delivery_duration(), now, kCMTimeInvalid};
+        if (!CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, useDesc, &timing, &sample)) {
             CMTime ns = CMTimeConvertScale(now, NSEC_PER_SEC, kCMTimeRoundingMethod_Default);
             [_stream sendSampleBuffer:sample discontinuity:0 hostTimeInNanoseconds:ns.value];
             CFRelease(sample);
             ++_frames;
             if (_frames == 1 || _frames % 50 == 0) stage(@"streaming", _mode, _frames);
         }
+        if (bufDesc) CFRelease(bufDesc);
     }
     CVPixelBufferRelease(pixels);
     return sample != NULL;
