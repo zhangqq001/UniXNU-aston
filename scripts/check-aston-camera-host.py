@@ -20,6 +20,7 @@ code = r"""
 #include <memory>
 #include <vector>
 #include "AstonCameraAbi.h"
+#include "AstonCameraSurface.h"
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
 static void IOSleep(unsigned) {}
@@ -137,6 +138,23 @@ void testBuffers() {
     assert(Mem::calls == calls);
 }
 int main() {
+    AstonNV12Layout planes = {};
+    assert(!aston_nv12_layout(0, 768, &planes));
+    assert(!aston_nv12_layout(815, 612, &planes));
+    assert(!aston_nv12_layout(576, 431, &planes));
+    assert(!aston_nv12_layout(1026, 768, &planes));
+    assert(!aston_nv12_layout(1024, 768, nullptr));
+    for (unsigned mode = 1; mode < ASTON_CAM_MODE_COUNT; ++mode) {
+        AstonCamStartReq raw = {};
+        assert(aston_cam_layout(mode, &raw));
+        size_t w = raw.width / 4, h = raw.height / 4;
+        assert(aston_nv12_layout(w, h, &planes));
+        assert(planes.row >= w && planes.row - w < 128 && !(planes.row % 128));
+        assert(!(planes.uvOffset % 16384) && !(planes.bytes % 16384));
+        assert(planes.uvOffset >= planes.row * h);
+        assert(planes.bytes >= planes.uvOffset + planes.row * h / 2);
+        assert(planes.bytes <= 1179648);
+    }
     for (unsigned gpio : {104, 120, 208, 209, 112, 117}) {
         for (uint32_t original : {0x001u, 0x801u, 0x1801u}) {
             Pin pin;
@@ -229,7 +247,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
     exe = Path(td) / "test"
     subprocess.run([os.getenv("CXX", "clang++"), "-std=c++17", "-Wall", "-Wextra",
-                    "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package",
+                    "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package", "-I", ROOT / "scripts/sideload",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 layouts, DMA reuse, 12 buffer failures and status ABI OK")
+print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 and NV12 layouts, DMA reuse, 12 buffer failures and status ABI OK")

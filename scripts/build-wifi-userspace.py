@@ -130,7 +130,7 @@ camera_info.write_bytes(plistlib.dumps({
 }))
 subprocess.run([
     "xcrun", "clang", *sideload_flags, "-framework", "AVFoundation",
-    "-framework", "CoreMedia", "-framework", "CoreVideo",
+    "-framework", "CoreMedia", "-framework", "CoreVideo", "-framework", "IOSurface",
     "-Wl,-sectcreate,__TEXT,__info_plist," + str(camera_info),
     str(sideload_src / "AstonCameraProvider.m"), "-o", str(camera_bin),
 ], check=True)

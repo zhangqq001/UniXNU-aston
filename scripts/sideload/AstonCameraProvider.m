@@ -5,12 +5,14 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <signal.h>
 #import <unistd.h>
 #include "AstonCameraIdentity.h"
 #include "AstonCameraPipe.h"
+#include "AstonCameraSurface.h"
 
 // CoreMediaIO is present on the target but absent from the iPhone SDK.
 @interface NSObject (AstonCMIO)
@@ -62,6 +64,84 @@ static NSString *fourcc_str(FourCharCode code) {
     return [NSString stringWithUTF8String:c] ?: @"????";
 }
 
+// CoreVideo's automatic IOSurface layout failed on the board before the
+// first socket read. Describe both NV12 planes explicitly for interprocess
+// delivery. Never pass a non-shareable heap buffer to CMIO.
+static CVReturn createPreviewBuffer(size_t w, size_t h, OSType code, CVPixelBufferRef *result) {
+    *result = NULL;
+    AstonNV12Layout layout;
+    if (!aston_nv12_layout(w, h, &layout)) return kCVReturnInvalidSize;
+    NSArray *planes = @[
+        @{(__bridge NSString *)kIOSurfacePlaneWidth:@(w),
+          (__bridge NSString *)kIOSurfacePlaneHeight:@(h),
+          (__bridge NSString *)kIOSurfacePlaneBytesPerElement:@1,
+          (__bridge NSString *)kIOSurfacePlaneBytesPerRow:@(layout.row),
+          (__bridge NSString *)kIOSurfacePlaneOffset:@0,
+          (__bridge NSString *)kIOSurfacePlaneSize:@(layout.uvOffset)},
+        @{(__bridge NSString *)kIOSurfacePlaneWidth:@(w / 2),
+          (__bridge NSString *)kIOSurfacePlaneHeight:@(h / 2),
+          (__bridge NSString *)kIOSurfacePlaneBytesPerElement:@2,
+          (__bridge NSString *)kIOSurfacePlaneBytesPerRow:@(layout.row),
+          (__bridge NSString *)kIOSurfacePlaneOffset:@(layout.uvOffset),
+          (__bridge NSString *)kIOSurfacePlaneSize:@(layout.bytes - layout.uvOffset)}
+    ];
+    NSDictionary *spec = @{(__bridge NSString *)kIOSurfaceWidth:@(w),
+                           (__bridge NSString *)kIOSurfaceHeight:@(h),
+                           (__bridge NSString *)kIOSurfacePixelFormat:@(code),
+                           (__bridge NSString *)kIOSurfacePlaneInfo:planes,
+                           (__bridge NSString *)kIOSurfaceAllocSize:@(layout.bytes)};
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)spec);
+    BOOL created = surface != NULL;
+    CVReturn rc = kCVReturnAllocationFailed;
+    if (surface) {
+        rc = CVPixelBufferCreateWithIOSurface(NULL, surface, NULL, result);
+        CFRelease(surface);
+    }
+    if (rc || !*result) {
+        NSLog(@"[AstonCamera] NV12 surface=%d wrap=%d", created, rc);
+        if (*result) { CVPixelBufferRelease(*result); *result = NULL; }
+        NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+        rc = CVPixelBufferCreate(NULL, w, h, code, (__bridge CFDictionaryRef)attrs, result);
+    }
+    CVPixelBufferRef b = *result;
+    if (!rc && b && CVPixelBufferGetIOSurface(b) && CVPixelBufferGetPixelFormatType(b) == code &&
+        CVPixelBufferGetWidth(b) == w && CVPixelBufferGetHeight(b) == h &&
+        CVPixelBufferGetPlaneCount(b) == 2 &&
+        CVPixelBufferGetWidthOfPlane(b, 0) == w && CVPixelBufferGetHeightOfPlane(b, 0) == h &&
+        CVPixelBufferGetWidthOfPlane(b, 1) == w / 2 && CVPixelBufferGetHeightOfPlane(b, 1) == h / 2 &&
+        CVPixelBufferGetBytesPerRowOfPlane(b, 0) >= w && CVPixelBufferGetBytesPerRowOfPlane(b, 1) >= w)
+        return kCVReturnSuccess;
+    if (b) CVPixelBufferRelease(b);
+    *result = NULL;
+    return rc ? rc : kCVReturnInvalidPixelBufferAttributes;
+}
+
+// Test allocation and CPU mapping without powering a sensor or saving pixels.
+static NSArray *probeBuffers(void) {
+    NSMutableArray *checks = [NSMutableArray array];
+    for (unsigned mode = 1; mode < ASTON_CAM_MODE_COUNT; ++mode) {
+        AstonCamStartReq raw;
+        if (!aston_cam_layout(mode, &raw)) continue;
+        for (NSNumber *sub in @[@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+                                @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)]) {
+            CVPixelBufferRef pixels = NULL;
+            CVReturn rc = createPreviewBuffer(raw.width / 4, raw.height / 4, sub.unsignedIntValue, &pixels);
+            if (!rc) {
+                rc = CVPixelBufferLockBaseAddress(pixels, 0);
+                if (!rc) {
+                    BOOL mapped = CVPixelBufferGetBaseAddressOfPlane(pixels, 0) &&
+                                  CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
+                    rc = CVPixelBufferUnlockBaseAddress(pixels, 0);
+                    if (!mapped) rc = kCVReturnAllocationFailed;
+                }
+                CVPixelBufferRelease(pixels);
+            }
+            [checks addObject:@{@"mode":@(mode), @"type":fourcc_str(sub.unsignedIntValue), @"rc":@(rc)}];
+        }
+    }
+    return checks;
+}
+
 // Run as a separate, short-lived process. Device discovery never opens a stream.
 static int discover(void) {
     alarm(12);
@@ -111,7 +191,7 @@ static int discover(void) {
             }
         }
     }
-    return report(ASTON_DISCOVERY_STATUS, @{@"phase":@"complete", @"count":@(devices.count),
+    return report(ASTON_DISCOVERY_STATUS, @{@"phase":@"complete", @"buffers":probeBuffers(), @"count":@(devices.count),
                                            @"matched":found, @"roles":roles, @"external":@(external != nil)}) ? 0 : 1;
 }
 
@@ -377,10 +457,14 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
         : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(_desc[idx]);
     CVPixelBufferRef pixels = NULL;
-    NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
-    if (CVPixelBufferCreate(NULL, dims.width, dims.height, pixFmt,
-                            (__bridge CFDictionaryRef)attrs, &pixels) || !pixels) return NO;
+    CVReturn rc = createPreviewBuffer(dims.width, dims.height, pixFmt, &pixels);
+    if (rc) {
+        NSLog(@"[AstonCamera] NV12 allocation failed mode=%u rc=%d", _mode, rc);
+        stage(@"surface-failed", _mode, _frames);
+        return NO;
+    }
     CMSampleBufferRef sample = NULL;
+    BOOL sent = NO;
     if (receiveBiPlanarNV12(_fd, (uint8_t *)_bgraScratch.mutableBytes, _bgraScratch.length,
                             pixels, videoRange)) {
         CMVideoFormatDescriptionRef bufDesc = NULL;
@@ -390,17 +474,24 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
         }
         CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
         CMSampleTimingInfo timing = {delivery_duration(), now, kCMTimeInvalid};
-        if (!CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, useDesc, &timing, &sample)) {
+        OSStatus sampleRC = CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, useDesc, &timing, &sample);
+        if (!sampleRC && sample) {
             CMTime ns = CMTimeConvertScale(now, NSEC_PER_SEC, kCMTimeRoundingMethod_Default);
             [_stream sendSampleBuffer:sample discontinuity:0 hostTimeInNanoseconds:ns.value];
-            CFRelease(sample);
+            sent = YES;
             ++_frames;
             if (_frames == 1 || _frames % 50 == 0) stage(@"streaming", _mode, _frames);
+        } else {
+            NSLog(@"[AstonCamera] NV12 sample failed mode=%u rc=%d", _mode, (int)sampleRC);
+            stage(@"sample-failed", _mode, _frames);
         }
         if (bufDesc) CFRelease(bufDesc);
+    } else {
+        stage(@"pixels-failed", _mode, _frames);
     }
     CVPixelBufferRelease(pixels);
-    return sample != NULL;
+    if (sample) CFRelease(sample);
+    return sent;
 }
 - (void)closeOnWorker {
     if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
@@ -430,7 +521,6 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
         dispatch_source_set_event_handler(self->_timer, ^{
             @autoreleasepool {
                 if (![self deliver]) {
-                    stage(@"frame-failed", mode, self->_frames);
                     [self closeOnWorker];
                 }
             }

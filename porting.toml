@@ -537,6 +537,8 @@ inputs = ["PJE110 camera wiring from the live Android FDT, module configuration 
 configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The default policy permits com.apple.cameracaptured. The separate org.unixnu.camera job publishes three CMIO sources. Install each locally extracted mode via the loopback table endpoint."]
 procedure = ["Match the Android probe and streaming logs to the FDT, then use scripts/extract-aston-camera-mode.py with the installed module to export the power sequence and preview register table.", "Bring up one raw stream through CAMSS and check frame sizes, timestamps and DMA completion before connecting the iOS capture provider."]
 findings = [
+    "On b13d736 the wide camera omitted the Depth handler (0x80), returned success and reached AVCaptureSessionDidStartRunning in Photo/BackWide. The provider acquired IMX890 but CoreVideo failed to allocate the 1024 by 768 420f IOSurface with -6662 before the first frame. The phone reported zero delivered frames and released the sensor. No new camera crash reports appeared in the test window.",
+    "The provider now describes both NV12 planes explicitly and wraps the surface in a CVPixelBuffer. The discovery report checks both formats on each preview size without opening a stream.",
     "On 8951a34 AVFoundation advertised 420f and 420v and the Photo preset on all three devices. Wide, front and ultrawide returned 8, 6 and 7 formats respectively. The stock Camera reached session graph construction. BWMultiStreamCameraSourceNode reported -12780 while setting VideoOutputHandlers. The provider received no stream request and delivered zero frames.",
     "The 24A446 CMIO stream accepts PrimaryScaler, IntermediateTap and StillImage handlers. It rejects the presence of nine auxiliary keys even in a disabled state. The board adapter filters optional handlers and inactive flags only for the three provider UUIDs. It preserves explicit requests to enable unsupported outputs and propagates the original setter result.",
     "Device test aed301f recorded 12 distinct JPEGs for each rear camera. IMX890 produced about 30 RAW10 frames per second and IMX355 about 16. S5K3P9 returned -60 twice before reporting a chip ID. The active reset and CCI pins on slot 3 require qcom,apps on pads advertising extended ownership.",
@@ -570,7 +572,7 @@ findings = [
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
 limits = ["The stock session has yet to deliver a live frame. The provider timer currently schedules delivery at 10 fps. The advertised frame duration range does not establish the delivered frame rate."]
-next_action = ["Measure the output adapter mask and setter status during a stock Camera launch. Check for an active native stream, increasing provider frame counts, a visible preview, lens changes and clean shutdown."]
+next_action = ["Check the six buffer allocation and mapping results in discovery. If those pass, launch Camera and verify increasing provider frame counts, visible preview, lens changes and clean shutdown."]
 
 [[area.evidence]]
 kind = "source"
