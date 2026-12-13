@@ -1,20 +1,66 @@
 // SPDX-License-Identifier: MIT
-// PJE110 default capture device for the 24A446 AppleCamera service ABI.
-// The original CMIO service is the only image source. Do not wait for a
-// provider here: cameracaptured can be registering it on this same queue.
+// PJE110 camera integration hooks for 24A446 cameracaptured (loaded via ISP.mediacapture).
+// Eliminates the broken VM "Default" D94 fallback, suppresses failing Portrait/SDOF CI prewarm
+// shaders, and maps the three working CMIO sensors to Back Wide, Front, and Back Ultra Wide.
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <objc/runtime.h>
 #import "AstonCameraIdentity.h"
 
-@protocol AstonDeviceDiscovery
-+ (id)sharedInstance;
-- (NSArray *)devices;
-- (NSUUID *)deviceID;
-@end
-
-typedef int32_t (*CreateFromExtension)(CFAllocatorRef, NSString *, id, CFTypeRef *);
 typedef void *(*GetDerivedStorage)(CFTypeRef);
+typedef void *(*AstonDeviceInitIMP)(void *, SEL, CFTypeRef, __unsafe_unretained NSString *);
+typedef void *(*AstonCopyStreamsIMP)(void *, SEL, __unsafe_unretained id, int32_t *);
+typedef void *(*AstonBackingInitIMP)(
+    void *, SEL, uint32_t,
+    __unsafe_unretained id, __unsafe_unretained id, __unsafe_unretained id,
+    __unsafe_unretained id, __unsafe_unretained id, __unsafe_unretained id);
+
 enum { DeviceUnavailable = -12786 };
+
+typedef struct {
+    unsigned mode;
+    NSString *__unsafe_unretained uniqueID;
+    NSString *__unsafe_unretained name;
+    int position;
+    int deviceType;
+    const char *portTypeSym;
+    NSString *__unsafe_unretained portFallback;
+} AstonRoleSpec;
+
+static const AstonRoleSpec kAstonRoles[3] = {
+    {
+        ASTON_CAM_MODE_IMX890,
+        @"com.apple.avfoundation.avcapturedevice.built-in_video:0",
+        @"Back Camera",
+        1,
+        2,
+        "kFigCapturePortType_BackFacingCamera",
+        @"PortTypeBack",
+    },
+    {
+        ASTON_CAM_MODE_S5K3P9,
+        @"com.apple.avfoundation.avcapturedevice.built-in_video:1",
+        @"Front Camera",
+        2,
+        2,
+        "kFigCapturePortType_FrontFacingCamera",
+        @"PortTypeFront",
+    },
+    {
+        ASTON_CAM_MODE_IMX355,
+        @"com.apple.avfoundation.avcapturedevice.built-in_video:5",
+        @"Back Ultra Wide Camera",
+        1,
+        7,
+        "kFigCapturePortType_BackFacingSuperWideCamera",
+        @"PortTypeBackSuperWide",
+    },
+};
+
+static NSString *gAstonUUIDs[3] = {nil, nil, nil};
+static AstonDeviceInitIMP gOrigDeviceInit = NULL;
+static AstonCopyStreamsIMP gOrigCopyStreams = NULL;
+static AstonBackingInitIMP gOrigBackingInit = NULL;
 
 static NSString *aston_sym_str(const char *sym, NSString *fallback) {
     const void *const *ptr = (const void *const *)dlsym(RTLD_DEFAULT, sym);
@@ -31,7 +77,7 @@ static BOOL aston_cf_eq_str(const void *ptr, NSString *expected) {
     if (!ptr || !expected) return NO;
     CFTypeRef ref = (CFTypeRef)ptr;
     if (CFGetTypeID(ref) != CFStringGetTypeID()) return NO;
-    return [(__bridge NSString *)ref isEqualToString:expected];
+    return [(__bridge NSString *)ref compare:expected options:NSCaseInsensitiveSearch] == NSOrderedSame;
 }
 
 static BOOL aston_cf_has_prefix(const void *ptr, NSString *prefix) {
@@ -41,154 +87,221 @@ static BOOL aston_cf_has_prefix(const void *ptr, NSString *prefix) {
     return [(__bridge NSString *)ref hasPrefix:prefix];
 }
 
-static NSMutableArray *gRetainedPeers = nil;
+static NSInteger aston_role_index_for_uuid(NSString *uuidStr) {
+    if (![uuidStr isKindOfClass:[NSString class]]) return -1;
+    for (NSInteger i = 0; i < 3; ++i) {
+        if (gAstonUUIDs[i] &&
+            [uuidStr compare:gAstonUUIDs[i] options:NSCaseInsensitiveSearch] == NSOrderedSame) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void aston_noop_prewarm_portrait(void *rawSelf, SEL _cmd, NSInteger version, BOOL semantic) {
+    (void)rawSelf;
+    (void)_cmd;
+    (void)version;
+    (void)semantic;
+}
+
+static void aston_noop_prewarm_sdof(void *rawSelf, SEL _cmd) {
+    (void)rawSelf;
+    (void)_cmd;
+}
+
+static void *aston_device_init_hook(
+    void *rawSelf, SEL _cmd, CFTypeRef figDev, __unsafe_unretained NSString *deviceID) {
+    @autoreleasepool {
+        NSInteger roleIdx = aston_role_index_for_uuid(deviceID);
+        if (figDev && roleIdx > 0) {
+            GetDerivedStorage getStorage = (GetDerivedStorage)dlsym(
+                RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
+            if (getStorage) {
+                void **devS = (void **)getStorage(figDev);
+                if (devS && aston_cf_eq_str(devS[0], deviceID) && devS[1]) {
+                    id streamArrObj = (__bridge id)devS[1];
+                    if ([streamArrObj isKindOfClass:[NSArray class]] &&
+                        [(NSArray *)streamArrObj count] == 1) {
+                        CFTypeRef st = (__bridge CFTypeRef)[(NSArray *)streamArrObj objectAtIndex:0];
+                        void **stS = (void **)getStorage(st);
+                        if (stS && stS[0] == (const void *)st &&
+                            aston_cf_has_prefix(stS[3], @"PortType") &&
+                            aston_cf_eq_str(stS[6], deviceID)) {
+                            NSString *targetPort = aston_sym_str(
+                                kAstonRoles[roleIdx].portTypeSym, kAstonRoles[roleIdx].portFallback);
+                            if (!aston_cf_eq_str(stS[3], targetPort)) {
+                                CFTypeRef oldPort = (CFTypeRef)stS[3];
+                                stS[3] = (void *)CFRetain((__bridge CFTypeRef)targetPort);
+                                CFRelease(oldPort);
+                                NSLog(@"[AstonCameraDevice] stream port %@ -> %@",
+                                      kAstonRoles[roleIdx].name, targetPort);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return gOrigDeviceInit(rawSelf, _cmd, figDev, deviceID);
+}
+
+@interface NSObject (AstonDeviceIDSelector)
+- (NSString *)deviceID;
+@end
+
+static void *aston_copy_streams_hook(
+    void *rawSelf, SEL _cmd, __unsafe_unretained id portTypes, int32_t *outErr) {
+    void *res = gOrigCopyStreams(rawSelf, _cmd, portTypes, outErr);
+    if (res && [(__bridge id)res isKindOfClass:[NSArray class]] &&
+        [(NSArray *)(__bridge id)res count] > 0) {
+        return res;
+    }
+
+    NSString *fallbackPort = nil;
+    @autoreleasepool {
+        id devObj = (__bridge id)rawSelf;
+        if (devObj && [devObj respondsToSelector:@selector(deviceID)] &&
+            [portTypes isKindOfClass:[NSArray class]] && [(NSArray *)portTypes count] == 1) {
+            id reqPort = [(NSArray *)portTypes objectAtIndex:0];
+            NSString *backPort = aston_sym_str(
+                kAstonRoles[0].portTypeSym, kAstonRoles[0].portFallback);
+            if ([reqPort isKindOfClass:[NSString class]] &&
+                [(NSString *)reqPort isEqualToString:backPort]) {
+                NSInteger roleIdx = aston_role_index_for_uuid([devObj deviceID]);
+                if (roleIdx > 0) {
+                    fallbackPort = aston_sym_str(
+                        kAstonRoles[roleIdx].portTypeSym, kAstonRoles[roleIdx].portFallback);
+                }
+            }
+        }
+    }
+
+    if (fallbackPort) {
+        if (res) CFRelease((CFTypeRef)res);
+        if (outErr) *outErr = 0;
+        @autoreleasepool {
+            return gOrigCopyStreams(rawSelf, _cmd, @[fallbackPort], outErr);
+        }
+    }
+    return res;
+}
+
+static NSDictionary *aston_rewrite_backing_attributes(id attributes, id formats) {
+    if (![attributes isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *capID = [(NSDictionary *)attributes objectForKey:@"CaptureDeviceID"];
+    NSInteger roleIdx = aston_role_index_for_uuid(capID);
+    if (roleIdx < 0) return nil;
+
+    const AstonRoleSpec *spec = &kAstonRoles[roleIdx];
+    NSMutableDictionary *mut = [(NSDictionary *)attributes mutableCopy];
+    [mut setObject:spec->uniqueID forKey:@"UniqueID"];
+    [mut setObject:spec->uniqueID forKey:@"ModelID"];
+    [mut setObject:@(spec->position) forKey:@"Position"];
+    [mut setObject:@(spec->deviceType) forKey:@"DeviceType"];
+    [mut setObject:spec->name forKey:@"LocalizedName"];
+    [mut setObject:spec->name forKey:@"NonLocalizedName"];
+
+    unsigned long fmtCount = [formats isKindOfClass:[NSArray class]]
+        ? (unsigned long)[(NSArray *)formats count] : 0UL;
+    NSLog(@"[AstonCameraDevice] backing %@ -> uid=%@ pos=%d type=%d formats=%lu",
+          spec->name, spec->uniqueID, spec->position, spec->deviceType, fmtCount);
+    return [mut copy];
+}
+
+static void *aston_backing_init_hook(
+    void *rawSelf, SEL _cmd, uint32_t mediaType,
+    __unsafe_unretained id attributes, __unsafe_unretained id cachedProperties,
+    __unsafe_unretained id formats, __unsafe_unretained id missingFormatNames,
+    __unsafe_unretained id syncIDs, __unsafe_unretained id unsyncIDs) {
+    NSDictionary *rewritten = nil;
+    @autoreleasepool {
+        rewritten = aston_rewrite_backing_attributes(attributes, formats);
+    }
+    id effectiveAttrs = rewritten ? rewritten : attributes;
+    return gOrigBackingInit(
+        rawSelf, _cmd, mediaType, effectiveAttrs, cachedProperties,
+        formats, missingFormatNames, syncIDs, unsyncIDs);
+}
+
+static void aston_install_hooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @autoreleasepool {
+            for (unsigned i = 0; i < 3; ++i) {
+                gAstonUUIDs[i] = aston_camera_id(kAstonRoles[i].mode, 0).UUIDString;
+            }
+
+            BOOL portraitOK = NO;
+            BOOL sdofOK = NO;
+            BOOL devInitOK = NO;
+            BOOL copyStreamsOK = NO;
+            BOOL backingInitOK = NO;
+
+            Class rendererCls = NSClassFromString(@"BWCoreImageFilterRenderer");
+            if (rendererCls) {
+                Method mPortrait = class_getClassMethod(
+                    rendererCls, NSSelectorFromString(@"prewarmPortraitFilterVersion:semanticStyleFilters:"));
+                if (mPortrait) {
+                    method_setImplementation(mPortrait, (IMP)aston_noop_prewarm_portrait);
+                    portraitOK = YES;
+                }
+                Method mSdof = class_getClassMethod(
+                    rendererCls, NSSelectorFromString(@"prewarmCoreImageSDOFRenderingFilter"));
+                if (mSdof) {
+                    method_setImplementation(mSdof, (IMP)aston_noop_prewarm_sdof);
+                    sdofOK = YES;
+                }
+            }
+
+            Class devCls = NSClassFromString(@"BWFigCaptureDevice");
+            if (devCls) {
+                Method mDevInit = class_getInstanceMethod(
+                    devCls, NSSelectorFromString(@"initWithFigCaptureDevice:deviceID:"));
+                if (mDevInit) {
+                    gOrigDeviceInit = (AstonDeviceInitIMP)method_setImplementation(
+                        mDevInit, (IMP)aston_device_init_hook);
+                    devInitOK = (gOrigDeviceInit != NULL);
+                }
+                Method mCopyStreams = class_getInstanceMethod(
+                    devCls, NSSelectorFromString(@"copyStreamsWithPortTypes:error:"));
+                if (mCopyStreams) {
+                    gOrigCopyStreams = (AstonCopyStreamsIMP)method_setImplementation(
+                        mCopyStreams, (IMP)aston_copy_streams_hook);
+                    copyStreamsOK = (gOrigCopyStreams != NULL);
+                }
+            }
+
+            Class backingCls = NSClassFromString(@"FigCaptureSourceBacking");
+            if (backingCls) {
+                Method mBackingInit = class_getInstanceMethod(
+                    backingCls,
+                    NSSelectorFromString(@"initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:"));
+                if (mBackingInit) {
+                    gOrigBackingInit = (AstonBackingInitIMP)method_setImplementation(
+                        mBackingInit, (IMP)aston_backing_init_hook);
+                    backingInitOK = (gOrigBackingInit != NULL);
+                }
+            }
+
+            NSLog(@"[AstonCameraDevice] hooks portrait=%d sdof=%d devInit=%d copyStreams=%d backingInit=%d",
+                  portraitOK ? 1 : 0, sdofOK ? 1 : 0, devInitOK ? 1 : 0,
+                  copyStreamsOK ? 1 : 0, backingInitOK ? 1 : 0);
+        }
+    });
+}
+
+__attribute__((constructor))
+static void aston_camera_device_ctor(void) {
+    aston_install_hooks();
+}
 
 __attribute__((visibility("default")))
 int32_t ISPCaptureDeviceCreate(CFAllocatorRef allocator, CFDictionaryRef options, CFTypeRef *out) {
+    (void)allocator;
     (void)options;
     if (!out) return -50;
     *out = NULL;
-    @autoreleasepool {
-        @try {
-            Class<AstonDeviceDiscovery> cls = (Class<AstonDeviceDiscovery>)NSClassFromString(
-                @"CMIOExtensionDiscoverySession");
-            CreateFromExtension create = (CreateFromExtension)dlsym(RTLD_DEFAULT,
-                "CMIOExtensionFigCaptureDeviceCreateInternal");
-            if (!create || ![(id)cls respondsToSelector:@selector(sharedInstance)]) {
-                NSLog(@"[AstonCameraDevice] capture interface unavailable");
-                return DeviceUnavailable;
-            }
-            id<AstonDeviceDiscovery> session = [cls sharedInstance];
-            if (![(id)session respondsToSelector:@selector(devices)]) return DeviceUnavailable;
-
-            const unsigned modes[3] = {
-                ASTON_CAM_MODE_IMX890,
-                ASTON_CAM_MODE_IMX355,
-                ASTON_CAM_MODE_S5K3P9,
-            };
-            NSUUID *uuids[3] = {
-                aston_camera_id(modes[0], 0),
-                aston_camera_id(modes[1], 0),
-                aston_camera_id(modes[2], 0),
-            };
-            NSString *portTypes[3] = {
-                aston_sym_str("kFigCapturePortType_BackFacingCamera", @"PortTypeBack"),
-                aston_sym_str("kFigCapturePortType_BackFacingSuperWideCamera", @"PortTypeBackSuperWide"),
-                aston_sym_str("kFigCapturePortType_FrontFacingCamera", @"PortTypeFront"),
-            };
-
-            BOOL present[3] = {NO, NO, NO};
-            unsigned readyCount = 0;
-            for (id<AstonDeviceDiscovery> device in [session devices]) {
-                if (![(id)device respondsToSelector:@selector(deviceID)]) continue;
-                NSUUID *devID = device.deviceID;
-                for (unsigned i = 0; i < 3; ++i) {
-                    if (!present[i] && [uuids[i] isEqual:devID]) {
-                        present[i] = YES;
-                        readyCount++;
-                    }
-                }
-            }
-            if (readyCount < 3) {
-                NSLog(@"[AstonCameraDevice] awaiting source registration ready=%u/3", readyCount);
-                return DeviceUnavailable;
-            }
-
-            CFTypeRef devs[3] = {NULL, NULL, NULL};
-            int32_t rc = create(allocator, uuids[0].UUIDString, session, &devs[0]);
-            if (rc || !devs[0]) {
-                NSLog(@"[AstonCameraDevice] create wide rc=%d ready=0", rc);
-                return rc ? rc : DeviceUnavailable;
-            }
-
-            BOOL secondaryOK = YES;
-            for (unsigned i = 1; i < 3; ++i) {
-                int32_t subRC = create(allocator, uuids[i].UUIDString, session, &devs[i]);
-                if (subRC || !devs[i]) {
-                    NSLog(@"[AstonCameraDevice] create mode=%u rc=%d ready=%d", modes[i], subRC, devs[i] != NULL);
-                    secondaryOK = NO;
-                    break;
-                }
-            }
-
-            GetDerivedStorage getStorage = (GetDerivedStorage)dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
-            BOOL layoutOK = secondaryOK && (getStorage != NULL);
-            void **devS[3] = {NULL, NULL, NULL};
-            void **stS[3] = {NULL, NULL, NULL};
-            id streams[3] = {nil, nil, nil};
-
-            for (unsigned i = 0; layoutOK && i < 3; ++i) {
-                devS[i] = (void **)getStorage(devs[i]);
-                if (!devS[i] || !aston_cf_eq_str(devS[i][0], uuids[i].UUIDString) || !devS[i][1]) {
-                    layoutOK = NO;
-                    break;
-                }
-                id streamArr = (__bridge id)devS[i][1];
-                if (![streamArr isKindOfClass:[NSArray class]] || [(NSArray *)streamArr count] != 1) {
-                    layoutOK = NO;
-                    break;
-                }
-                id stObj = [(NSArray *)streamArr objectAtIndex:0];
-                CFTypeRef st = (__bridge CFTypeRef)stObj;
-                stS[i] = (void **)getStorage(st);
-                if (!stS[i] || stS[i][0] != (const void *)st ||
-                    !aston_cf_has_prefix(stS[i][3], @"PortType") ||
-                    !aston_cf_eq_str(stS[i][6], uuids[i].UUIDString)) {
-                    layoutOK = NO;
-                    break;
-                }
-                streams[i] = stObj;
-            }
-
-            if (layoutOK) {
-                NSMutableArray *allStreams = [NSMutableArray arrayWithCapacity:3];
-                for (unsigned i = 0; i < 3; ++i) {
-                    CFTypeRef oldPort = (CFTypeRef)stS[i][3];
-                    stS[i][3] = (void *)CFRetain((__bridge CFTypeRef)portTypes[i]);
-                    CFRelease(oldPort);
-                    [allStreams addObject:streams[i]];
-                }
-
-                // Detach streams from secondary wrapper devices so invalidating them cannot
-                // double-invalidate streams owned by the primary FigCaptureDevice.
-                for (unsigned i = 1; i < 3; ++i) {
-                    CFTypeRef oldArr = (CFTypeRef)devS[i][1];
-                    devS[i][1] = (void *)CFBridgingRetain(@[]);
-                    CFRelease(oldArr);
-                }
-
-                CFTypeRef oldPrimaryArr = (CFTypeRef)devS[0][1];
-                devS[0][1] = (void *)CFBridgingRetain([allStreams copy]);
-                CFRelease(oldPrimaryArr);
-
-                @synchronized(cls) {
-                    if (!gRetainedPeers) {
-                        gRetainedPeers = [NSMutableArray arrayWithCapacity:2];
-                    } else {
-                        [gRetainedPeers removeAllObjects];
-                    }
-                    [gRetainedPeers addObject:CFBridgingRelease(devs[1])];
-                    [gRetainedPeers addObject:CFBridgingRelease(devs[2])];
-                    devs[1] = NULL;
-                    devs[2] = NULL;
-                }
-                NSLog(@"[AstonCameraDevice] create builtin streams=%lu ports=(%@,%@,%@)",
-                      (unsigned long)allStreams.count, portTypes[0], portTypes[1], portTypes[2]);
-            } else {
-                NSLog(@"[AstonCameraDevice] layout check skipped multi-stream assembly; keeping primary wide only");
-                for (unsigned i = 1; i < 3; ++i) {
-                    if (devs[i]) {
-                        CFRelease(devs[i]);
-                        devs[i] = NULL;
-                    }
-                }
-            }
-
-            *out = devs[0];
-            return 0;
-        } @catch (NSException *exception) {
-            NSLog(@"[AstonCameraDevice] discovery exception %@", exception.name);
-        }
-    }
+    aston_install_hooks();
     return DeviceUnavailable;
 }
