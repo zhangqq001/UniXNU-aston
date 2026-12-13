@@ -31,19 +31,19 @@ struct Mmio {
     uint32_t done = 1, resetAck = 1u << 24;
     std::vector<uint32_t> queue, executed;
     bool open(uint64_t address, uint32_t len) {
-        assert((address == 0xac15000 || address == 0xac16000) && len == 4096);
+        assert((address == 0xac15000 || address == 0xac16000 || address >= kTlmm) && len == 4096);
         if (!mapped) mapped = address;
         base = true;
         return base;
     }
     void close() { base = false; mapped = 0; }
-    uint32_t read(unsigned off) {
+    uint32_t read(unsigned off) const {
         if (off == 0x304 || off == 0x504) return queue.size();
         return reg[off/4];
     }
     void write(unsigned off, uint32_t value) {
         reg[off/4] = value;
-        if (!mapped) return; // PHY and TPG use the same offsets for other registers.
+        if (mapped >= kTlmm || !mapped) return; // PHY and TPG use the same offsets for other registers.
         switch (off) {
         case 0x004: reg[0xc0c/4] = resetAck; break;
         case 0x034: reg[0xc0c/4] = 1u << 25; break;
@@ -58,7 +58,7 @@ struct Mmio {
         }
     }
 };
-""" + section("struct HardwareCci {", "struct CamssPipeline {") + r"""
+""" + section("struct Pin {", "struct SensorBus {") + section("struct HardwareCci {", "struct CamssPipeline {") + r"""
 struct TestPipeline {
     Mmio tpg, csiphy;
 """ + section("    void startTpg13(", "    void startCsiphy2Cphy(") + section("    void startDphy(", "    void stopCsiphy(") + r"""
@@ -137,6 +137,23 @@ void testBuffers() {
     assert(Mem::calls == calls);
 }
 int main() {
+    for (unsigned gpio : {104, 120, 208, 209, 112, 117}) {
+        for (uint32_t original : {0x001u, 0x801u, 0x1801u}) {
+            Pin pin;
+            pin.io.close();
+            pin.io.reg[0] = original;
+            pin.io.reg[1] = 2;
+            assert(pin.open(gpio));
+            if (gpio == 104) pin.clockFunction();
+            else if (gpio == 120 || gpio == 117) pin.output(false);
+            else pin.cciFunction(true);
+            const bool dual = (original & 0x800u) != 0;
+            const bool front = gpio != 112 && gpio != 117;
+            assert((pin.io.read(0) & 0x1000u) == ((front && dual) ? 0x1000u : original & 0x1000u));
+            pin.close();
+            assert(pin.io.reg[0] == original && pin.io.reg[1] == 2 && !pin.io.base);
+        }
+    }
     testBuffers();
     assert(!IOBufferMemoryDescriptor::live && !IOBufferMemoryDescriptor::prepared);
     HardwareCci c;

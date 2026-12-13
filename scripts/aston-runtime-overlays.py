@@ -17,6 +17,7 @@ Writes OUT/ifnamer/Info.plist and OUT/report.json ({"directories": {addon prefix
 import argparse
 import json
 import plistlib
+import subprocess
 from pathlib import Path
 
 PLUGIN = 'System/Library/SystemConfiguration/InterfaceNamer.bundle/Info.plist'
@@ -41,7 +42,28 @@ def main():
     target.write_bytes(plistlib.dumps(info, fmt=fmt, sort_keys=False))
     if plistlib.loads(target.read_bytes()) != info:
         raise SystemExit('rewritten Info.plist does not read back')
-    (args.out / 'report.json').write_text(json.dumps({'directories': {'ifnamer': 'ifnamer'}}, indent=1) + '\n')
+    # Add the board driver only to the empty generic ISP slot. Never replace
+    # an original OS plug-in or alter the camera app or its configuration.
+    slot = args.os_root / 'System/Library/MediaCapture/ISP.mediacapture'
+    if not slot.parent.is_dir() or slot.exists() or slot.is_symlink():
+        raise SystemExit('expected an unused generic camera slot in 24A446')
+    camera = args.out / 'camera/ISP.mediacapture'
+    camera.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[1]
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    subprocess.run([
+        'xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-isysroot', sdk,
+        '-dynamiclib', '-install_name', '/' + str(slot.relative_to(args.os_root)),
+        '-O2', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-fvisibility=hidden',
+        '-framework', 'Foundation', '-I', root / 'package',
+        root / 'scripts/sideload/AstonCameraDevice.m', '-o', camera,
+    ], check=True)
+    camera.chmod(0o755)
+    subprocess.run(['codesign', '--force', '--sign', '-', '--timestamp=none', '--pagesize', '4096',
+                    '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.camera.device', camera], check=True)
+    subprocess.run(['codesign', '--verify', '--strict', camera], check=True)
+    directories = {'ifnamer': 'ifnamer', 'camera': 'camera'}
+    (args.out / 'report.json').write_text(json.dumps({'directories': directories}, indent=1) + '\n')
     print(f'InterfaceNamer timeouts {before} -> {TIMEOUTS} ({"binary" if fmt == plistlib.FMT_BINARY else "XML"} plist)')
 
 

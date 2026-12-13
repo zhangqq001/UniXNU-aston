@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8706,3 +8706,12 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
++	/* PJE110 provides the generic capture entry in a read-only union.
++	 * MediaCapture is an empty directory on the 24A446 system volume. */
++	static const char camera_source[] = "/private/var/ngpu/camera";
++	static const char camera_point[] = "/System/Library/MediaCapture";
++	static volatile int camera_stage, camera_status;
++	native_gpu_addon_mount(p, scratch, 0x600, camera_source, sizeof(camera_source),
++	    camera_point, sizeof(camera_point), camera_point, "/System/Library/MediaCapture/ISP.mediacapture",
++	    &camera_stage, &camera_status);
++	printf("aston: MediaCapture mount stage %d status %d\\n", camera_stage, camera_status);
+ 	/* iPadOS 27 imports jobs from this precompiled dictionary. The owner
+ 	 * overlay adds its Wi-Fi job while retaining every original entry. */
+ 	static const char wifi_xpc_source[] = "/private/var/ngpu/xpc";

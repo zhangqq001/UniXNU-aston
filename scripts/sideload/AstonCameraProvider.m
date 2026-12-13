@@ -9,7 +9,7 @@
 #import <dlfcn.h>
 #import <signal.h>
 #import <unistd.h>
-#include "AstonCameraAbi.h"
+#include "AstonCameraIdentity.h"
 #include "AstonCameraPipe.h"
 
 // CoreMediaIO is present on the target but absent from the iPhone SDK.
@@ -31,14 +31,11 @@
 - (void)setActiveFormatIndex:(NSNumber *)index;
 - (NSNumber *)activeFormatIndex;
 - (void)setFrameDuration:(NSDictionary *)time;
++ (id)propertyStateWithValue:(id)value;
+- (void)setPropertyState:(id)state forProperty:(NSString *)property;
 @end
 
 static NSString *const names[] = {nil, @"Aston 1x IMX890", @"Aston Front S5K3P9", @"Aston 0.6x IMX355"};
-static NSUUID *identifier(unsigned mode, unsigned stream) {
-    return [[NSUUID alloc] initWithUUIDString:
-            [NSString stringWithFormat:@"a2a38851-68f7-4ce9-8160-65721959%02u%02u", mode, stream]];
-}
-
 static BOOL report(NSString *file, NSDictionary *info) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
     return [data writeToFile:file atomically:YES];
@@ -65,16 +62,20 @@ static int discover(void) {
         discoverySessionWithDeviceTypes:types mediaType:AVMediaTypeVideo
         position:AVCaptureDevicePositionUnspecified].devices;
     NSMutableArray *found = [NSMutableArray array];
+    NSMutableArray *roles = [NSMutableArray array];
     for (AVCaptureDevice *dev in devices) {
+        [roles addObject:@{@"position":@(dev.position), @"type":dev.deviceType,
+                           @"formats":@(dev.formats.count)}];
         for (unsigned i = 1; i < ASTON_CAM_MODE_COUNT; ++i) {
-            if ([dev.uniqueID caseInsensitiveCompare:identifier(i, 0).UUIDString] == NSOrderedSame ||
+            if ([dev.uniqueID rangeOfString:aston_camera_id(i, 0).UUIDString options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [dev.localizedName isEqual:aston_camera_port(i)] ||
                 [dev.localizedName isEqual:names[i]]) {
                 [found addObject:@{@"mode":@(i), @"position":@(dev.position), @"type":dev.deviceType}];
             }
         }
     }
     return report(ASTON_DISCOVERY_STATUS, @{@"phase":@"complete", @"count":@(devices.count),
-                                           @"matched":found, @"external":@(external != nil)}) ? 0 : 1;
+                                           @"matched":found, @"roles":roles, @"external":@(external != nil)}) ? 0 : 1;
 }
 
 static NSSet *keys(NSArray<NSString *> *suffixes) {
@@ -84,6 +85,15 @@ static NSSet *keys(NSArray<NSString *> *suffixes) {
         if (key) [set addObject:key];
     }
     return set;
+}
+
+static void property(NSObject *target, const char *name, id value) {
+    NSString *key = symbol(name);
+    Class state = NSClassFromString(@"CMIOExtensionPropertyState");
+    if (key && value && [state respondsToSelector:@selector(propertyStateWithValue:)] &&
+        [target respondsToSelector:@selector(setPropertyState:forProperty:)]) {
+        [target setPropertyState:[state propertyStateWithValue:value] forProperty:key];
+    }
 }
 
 static CMTime duration(void) { return CMTimeMake(1, 10); }
@@ -116,11 +126,12 @@ static CMTime duration(void) { return CMTimeMake(1, 10); }
 @property(nonatomic, strong) NSObject *device;
 @end
 @implementation DeviceSource
-- (NSSet *)availableProperties { return keys(@[@"DeviceModel", @"DeviceTransportType"]); }
+- (NSSet *)availableProperties { return keys(@[@"DeviceModel", @"DeviceTransportType", @"DeviceNameNonLocalized"]); }
 - (id)devicePropertiesForProperties:(NSSet *)props error:(NSError **)error {
     (void)props; (void)error;
     NSObject *result = [[NSClassFromString(@"CMIOExtensionDeviceProperties") alloc] initWithDictionary:@{}];
     [result setModel:names[_mode]];
+    property(result, "CMIOExtensionPropertyDeviceNameNonLocalized", aston_camera_port(_mode));
     [result setTransportType:@(0x626c746e)]; // 'bltn'
     return result;
 }
@@ -179,11 +190,16 @@ static BOOL receivePixels(int fd, CVPixelBufferRef pixels) {
     return self;
 }
 - (void)dealloc { if (_desc) CFRelease(_desc); }
-- (NSSet *)availableProperties { return keys(@[@"StreamActiveFormatIndex", @"StreamFrameDuration"]); }
+- (NSSet *)availableProperties { return keys(@[@"StreamActiveFormatIndex", @"StreamFrameDuration", @"StreamPosition",
+                                            @"StreamDeviceHasWideCamera", @"StreamDeviceHasUltraWideCamera"]); }
 - (id)streamPropertiesForProperties:(NSSet *)props error:(NSError **)error {
     (void)props; (void)error;
     NSObject *result = [[NSClassFromString(@"CMIOExtensionStreamProperties") alloc] initWithDictionary:@{}];
     [result setActiveFormatIndex:@0];
+    property(result, "CMIOExtensionPropertyStreamPosition",
+             @(_mode == ASTON_CAM_MODE_S5K3P9 ? AVCaptureDevicePositionFront : AVCaptureDevicePositionBack));
+    property(result, "CMIOExtensionPropertyStreamDeviceHasWideCamera", @(_mode != ASTON_CAM_MODE_IMX355));
+    property(result, "CMIOExtensionPropertyStreamDeviceHasUltraWideCamera", @(_mode == ASTON_CAM_MODE_IMX355));
     [result setFrameDuration:CFBridgingRelease(CMTimeCopyAsDictionary(duration(), NULL))];
     return result;
 }
@@ -293,10 +309,10 @@ static int serve(void) {
         DeviceSource *d = [DeviceSource new];
         d.mode = mode;
         d.device = [[NSClassFromString(@"CMIOExtensionDevice") alloc] initWithLocalizedName:names[mode]
-                       deviceID:identifier(mode, 0) source:d];
+                       deviceID:aston_camera_id(mode, 0) source:d];
         StreamSource *s = [[StreamSource alloc] initWithMode:mode];
         s.stream = [[NSClassFromString(@"CMIOExtensionStream") alloc] initWithLocalizedName:names[mode]
-                       streamID:identifier(mode, 1) direction:0 clockType:0 source:s];
+                       streamID:aston_camera_id(mode, 1) direction:0 clockType:0 source:s];
         if (!d.device || !s.stream || ![d.device addStream:s.stream error:nil] ||
             ![root.provider addDevice:d.device error:nil]) return 4;
         [root.sources addObjectsFromArray:@[d, s]];

@@ -199,6 +199,15 @@ struct Pin {
     Mmio io;
     uint32_t savedConfig = 0, savedOutput = 0;
     bool changed = false;
+    bool aonOwner = false;
+
+    // Kalama TLMM advertises dual ownership in bit 11. PJE110 selects
+    // qcom,apps on reset4 and the AON CCI pair. Preserve the initial owner
+    // separately so power-down also releases the pins after a partial setup.
+    uint32_t activeConfig() const {
+        constexpr uint32_t present = 1u << 11, apps = 1u << 12;
+        return (savedConfig & ~0x3ffu) | ((aonOwner && (savedConfig & present)) ? apps : 0);
+    }
 
     void close() {
         restore();
@@ -207,6 +216,8 @@ struct Pin {
     bool open(unsigned number) {
         if (io.base) return true;
         if (!io.open(kTlmm + 0x1000 * number, 0x1000)) return false;
+        aonOwner = number == kFront.resetPin || number == kFront.sda ||
+                   number == kFront.scl || number == kFront.mclkPin;
         savedConfig = io.read(0);
         savedOutput = io.read(4) & 2;
         return true;
@@ -214,21 +225,21 @@ struct Pin {
     void output(bool high) {
         changed = true;
         io.write(4, high ? 2 : 0);
-        io.write(0, (savedConfig & ~0x3ffu) | kGpioOutput);
+        io.write(0, activeConfig() | kGpioOutput);
     }
     void clockFunction() {
         changed = true;
-        io.write(0, (savedConfig & ~0x3ffu) | (1u << 2) | (1u << 6));
+        io.write(0, activeConfig() | (1u << 2) | (1u << 6));
     }
     void cciFunction(bool master1 = false) {
         changed = true;
         // Function 1, 4 mA on the wide sensor, 6 mA on master 1.
-        io.write(0, (savedConfig & ~0x3ffu) | (1u << 2) | ((master1 ? 2u : 1u) << 6) | 3u);
+        io.write(0, activeConfig() | (1u << 2) | ((master1 ? 2u : 1u) << 6) | 3u);
     }
     void releaseLine(bool release) {
         changed = true;
         io.write(4, 0);
-        io.write(0, (savedConfig & ~0x3ffu) | 3 | (release ? 0 : kGpioOutput));
+        io.write(0, activeConfig() | 3 | (release ? 0 : kGpioOutput));
     }
     void restore() {
         if (!changed || !io.base) return;
@@ -1664,6 +1675,11 @@ extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
                 IODelay(10);
                 uint32_t ver = 0;
                 rc = gEngine.cci.identify(ver, gEngine.sensorId, mode);
+                if ((rc == -60 || rc == -6) && mode == ASTON_CAM_MODE_S5K3P9) {
+                    // Cold CCI1 can need another fast-mode transaction after reset.
+                    IOSleep(10);
+                    rc = gEngine.cci.identify(ver, gEngine.sensorId, mode);
+                }
             }
         }
     }

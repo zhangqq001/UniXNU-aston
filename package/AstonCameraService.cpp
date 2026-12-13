@@ -20,7 +20,14 @@ extern "C" int aston_camera_stop_stream(AstonCamStatus *out);
 
 extern "C" { volatile int32_t aston_camera_service_state = 0; }
 
-class AstonCamera : public IOService {
+// Camera matching in 24A446 selects the generic MediaCapture plug-in for
+// this superclass. The public registry name and IOUserClient stay unchanged.
+class AppleCamera : public IOService {
+    OSDeclareDefaultStructors(AppleCamera)
+};
+OSDefineMetaClassAndStructors(AppleCamera, IOService)
+
+class AstonCamera : public AppleCamera {
     OSDeclareDefaultStructors(AstonCamera)
 public:
     bool startCamera() {
@@ -31,7 +38,7 @@ public:
         return true;
     }
 };
-OSDefineMetaClassAndStructors(AstonCamera, IOService)
+OSDefineMetaClassAndStructors(AstonCamera, AppleCamera)
 
 class AstonCameraUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AstonCameraUserClient)
