@@ -64,13 +64,25 @@ static int discover(void) {
     NSMutableArray *found = [NSMutableArray array];
     NSMutableArray *roles = [NSMutableArray array];
     for (AVCaptureDevice *dev in devices) {
-        [roles addObject:@{@"position":@(dev.position), @"type":dev.deviceType,
-                           @"formats":@(dev.formats.count)}];
-        for (unsigned i = 1; i < ASTON_CAM_MODE_COUNT; ++i) {
-            if ([dev.uniqueID rangeOfString:aston_camera_id(i, 0).UUIDString options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                [dev.localizedName isEqual:aston_camera_port(i)] ||
-                [dev.localizedName isEqual:names[i]]) {
-                [found addObject:@{@"mode":@(i), @"position":@(dev.position), @"type":dev.deviceType}];
+        NSString *uid = dev.uniqueID ?: @"";
+        NSString *dtype = dev.deviceType ?: @"";
+        [roles addObject:@{@"uniqueID":uid, @"name":dev.localizedName ?: @"",
+                           @"position":@(dev.position), @"type":dtype, @"formats":@(dev.formats.count)}];
+        if (dev.position == AVCaptureDevicePositionBack && [dtype isEqual:AVCaptureDeviceTypeBuiltInWideAngleCamera]) {
+            [found addObject:@{@"mode":@(ASTON_CAM_MODE_IMX890), @"role":@"builtin-wide",
+                               @"position":@(dev.position), @"type":dtype, @"uniqueID":uid}];
+        } else if (dev.position == AVCaptureDevicePositionFront && [dtype isEqual:AVCaptureDeviceTypeBuiltInWideAngleCamera]) {
+            [found addObject:@{@"mode":@(ASTON_CAM_MODE_S5K3P9), @"role":@"builtin-front",
+                               @"position":@(dev.position), @"type":dtype, @"uniqueID":uid}];
+        } else if (dev.position == AVCaptureDevicePositionBack && [dtype isEqual:AVCaptureDeviceTypeBuiltInUltraWideCamera]) {
+            [found addObject:@{@"mode":@(ASTON_CAM_MODE_IMX355), @"role":@"builtin-ultrawide",
+                               @"position":@(dev.position), @"type":dtype, @"uniqueID":uid}];
+        } else {
+            for (unsigned i = 1; i < ASTON_CAM_MODE_COUNT; ++i) {
+                if ([uid rangeOfString:aston_camera_id(i, 0).UUIDString options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    [found addObject:@{@"mode":@(i), @"role":@"cmio-uuid",
+                                       @"position":@(dev.position), @"type":dtype, @"uniqueID":uid}];
+                }
             }
         }
     }
@@ -132,7 +144,7 @@ static CMTime duration(void) { return CMTimeMake(1, 10); }
     NSObject *result = [[NSClassFromString(@"CMIOExtensionDeviceProperties") alloc] initWithDictionary:@{}];
     [result setModel:names[_mode]];
     property(result, "CMIOExtensionPropertyDeviceNameNonLocalized", aston_camera_port(_mode));
-    [result setTransportType:@(0x626c746e)]; // 'bltn'
+    [result setTransportType:@(0x76697274)]; // 'virt'
     return result;
 }
 - (BOOL)setDeviceProperties:(id)properties error:(NSError **)error {

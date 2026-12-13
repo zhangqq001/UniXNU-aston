@@ -560,15 +560,27 @@ findings = [
     "CCI0 now uses the Ace 3 command opcodes for addressed reads and locked writes. The probe publishes CciResult and CciIrq before the first runtime stream. The on-device app and USB client use the loopback camera endpoints. Status includes a sampled frame hash so a client can check for changing buffers without retrieving a photograph.",
     "On cf2ff55, hardware CCI returned 0x0890 and all three TPG samples showed stationary bars. Two IMX890 requests completed initialization and preview writes but failed with -12 before installing the RAW10 dimensions. The old frame count came from the preceding TPG stream.",
     "The camera worker now tries to reserve the preview pair before the sensor delay. The small TPG pair remains available if reservation fails. Power-on clears stale frame statistics. PreviewBufferResult and BufferCapacity report the boot allocation and per-buffer capacity. Runtime last_err distinguishes allocation, preparation, physical layout, SMMU lock and worker launch failures.",
+    "Device test 8bba532 proved ISPCaptureDeviceCreate opened AppleCamera (adapter_result 0 1, builtin 1), but cameracaptured crashed in a 5 s loop with SIGTRAP in CoreImage CIKernelReflection::consolidate (+0x18b8a4) while PrewarmThreadSafeSBPs loaded PortraitFilters. Disassembly of 24A446 CoreImage proved CIKernelReflection::parse (0x1a57ab708) accepted NBFunction's forwarded nil returnType/dataType (0) with zero arguments and then trapped consolidating an empty vector against CIKL source reflection; returning an unreflected 0xffff dataType lets CoreImage decline library reflection and continue cleanly.",
+    "Disassembly of 24A446 CMCapture proved CMIOExtensionFigCaptureDeviceCreateInternal only attaches firstObject of [device streams] (single stream) and CMIOExtensionFigCaptureStreamCreate only assigns PortTypeBack or PortTypeFrontExternal while AstonCameraProvider advertised three bltn devices, yielding three duplicate wide back cameras and BWFigCaptureDevice missing the front wide stream. AstonCameraDevice now waits until all three CMIO UUIDs are registered, validates the CMBaseObjectGetDerivedStorage layout, assembles all three streams onto the primary FigCaptureDevice with PortTypeBack, PortTypeBackSuperWide, and PortTypeFront, and AstonCameraProvider uses virt transportType with strict (position, deviceType) discovery.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["The front sensor needs a device retest. CMIO discovery alone exposes external cameras on 24A446. Default device creation through the board ISP adapter and preview in Camera remain unverified."]
-next_action = ["Check NativeCciId and RAW10 on all three physical cameras. Inspect AVFoundation roles and provider frame count for the default wide camera. Confirm that Camera presents a live preview."]
+limits = ["The AdrenoMetal returnType fix and three-stream built-in AstonCameraDevice assembly passed host checks; CI build and live device verification in stock Camera are pending."]
+next_action = ["Build and decrypt the updated package.yml image, then verify cameracaptured stability, three-role AVFoundation discovery, and stock com.apple.camera live preview and lens switching on PJE110."]
+
+[[area.evidence]]
+kind = "source"
+reference = "unixnu-patches/AdrenoMetal/0002-function-unreflected-return-type.patch"
+result = "Adds returnType returning MTLDataType 0xffff on NBFunction so 24A446 CoreImage CIKernelReflection::parse declines library reflection instead of trapping in CIKernelReflection::consolidate."
 
 [[area.evidence]]
 kind = "source"
 reference = "scripts/sideload/AstonCameraDevice.m"
-result = "The device adapter looks up the existing wide CMIO source by UUID and returns an error when it has not registered. It never waits for discovery on the camera service queue."
+result = "Waits for all three CMIO devices, verifies CMBaseObjectGetDerivedStorage invariants, sets PortTypeBack, PortTypeBackSuperWide, and PortTypeFront, detaches peer stream arrays, retains peer wrapper devices, and exposes a single three-stream built-in FigCaptureDevice."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/sideload/AstonCameraProvider.m"
+result = "Uses virt transport type for auxiliary CMIO devices so ISP.mediacapture owns the built-in roles, and records uniqueID, position, deviceType, and format count during discovery."
 
 [[area.evidence]]
 kind = "source"

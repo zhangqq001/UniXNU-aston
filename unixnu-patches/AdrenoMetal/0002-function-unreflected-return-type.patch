@@ -1,0 +1,32 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index b0e4293..9821f64 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1904,6 +1904,11 @@ static void noteUnalignedTexture(MTLTextureDescriptor *d,NSUInteger offset,NSUIn
+ @end
+ @implementation NBFunctionAttribute
+ @end
++@interface NBUnreflectedType : NSObject
++@end
++@implementation NBUnreflectedType
++- (MTLDataType)dataType {return (MTLDataType)0xffff;}
++@end
+ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length) {
+  const uint8_t *file=(const uint8_t *)bytes;
+  library.bytes=file;library.length=length;
+@@ -1964,6 +1969,15 @@ static void libraryAirBytes(NBLibrary *library,const void *bytes,size_t length)
+ - (MTLFunctionOptions)options {return MTLFunctionOptionNone;}
+ - (MTLPatchType)patchType {return _handle?(MTLPatchType)nmb_function_patch_type(_handle):MTLPatchTypeNone;}
+ - (NSInteger)patchControlPointCount {return _handle?(NSInteger)nmb_function_patch_control_point_count(_handle):0;}
++// _MTLFunction SPI queried by CoreImage (CIKernelReflection::parse). NBFunction has no AIR argument reflection yet;
++// answering nil made CoreImage accept dataType 0 with 0 arguments and trap in CIKernelReflection::consolidate when
++// merging against CIKL source reflection. An unrecognized dataType lets CoreImage decline library reflection cleanly.
++- (id)returnType {
++ static NBUnreflectedType *unreflected;
++ static dispatch_once_t once;
++ dispatch_once(&once,^{unreflected=[NBUnreflectedType new];});
++ return unreflected;
++}
+ @end
+ // The target's own accessors of MTLFunctionConstantValues (as the offline frontend reads them); their ABI is checked before any call.
+ @interface MTLFunctionConstantValues (NBOriginalConstantAccess)
