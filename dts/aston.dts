@@ -27,6 +27,16 @@
         status = "okay";
     };
 
+    // Camera presence flags read by libMobileGestalt (/arm-io/isp: camera-rear, camera-front).
+    // Compatible is omitted so no Apple ISP driver attempts to bind.
+    isp {
+        device_type = "isp";
+        unixnu,adt-name = "isp";
+        camera-rear = <1>;
+        camera-front = <1>;
+        status = "okay";
+    };
+
     // Handoff window as on the reference board: DarwinBoot owns its kernel window through UEFI AllocatePages (owned_memory_size).
     memory@80000000 {
         device_type = "memory";
