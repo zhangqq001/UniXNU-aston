@@ -135,12 +135,24 @@ subprocess.run([
     str(sideload_src / "AstonCameraProvider.m"), "-o", str(camera_bin),
 ], check=True)
 camera_bin.chmod(0o755)
+# Only the CMIO provider allocates shareable NV12 preview surfaces.
+camera_policy = {
+    "com.apple.private.security.no-container": True,
+    "com.apple.security.iokit-user-client-class": ["IOSurfaceRootUserClient"],
+}
+camera_entitlements = out / "camera-entitlements.plist"
+camera_entitlements.write_bytes(plistlib.dumps(camera_policy))
 subprocess.run([
     "codesign", "--force", "--sign", "-", "--timestamp=none",
     "--digest-algorithm", "sha256", "--identifier", camera_id,
-    "--entitlements", entitlements, camera_bin,
+    "--entitlements", camera_entitlements, camera_bin,
 ], check=True)
 subprocess.run(["codesign", "--verify", "--strict", camera_bin], check=True)
+signed_camera_policy = subprocess.check_output(
+    ["codesign", "-d", "--entitlements", ":-", camera_bin], stderr=subprocess.DEVNULL,
+)
+if plistlib.loads(signed_camera_policy) != camera_policy:
+    raise SystemExit("Signed camera entitlements differ from the requested IOSurface policy")
 camera_job = {
     "Label": camera_id, "ProgramArguments": ["/usr/libexec/" + camera_bin.name],
     "UserName": "root", "ProcessType": "Interactive", "ThrottleInterval": 60,
