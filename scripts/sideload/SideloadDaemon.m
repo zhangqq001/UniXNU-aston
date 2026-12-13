@@ -789,6 +789,42 @@ static int32_t sl_cam_map_locked(void) {
     return 0;
 }
 
+static NSDictionary *sl_reboot_reason_locked(uint32_t action) {
+    int32_t openRc = sl_cam_ensure_open_locked();
+    if (openRc != 0) {
+        return @{@"ok": @NO, @"step": @"open", @"kr": @(openRc)};
+    }
+    const SlIoKit *ik = sl_iokit();
+    uint64_t in[2] = {ASTON_REBOOT_MAGIC, (uint64_t)action};
+    uint64_t out[2] = {0, 0};
+    uint32_t outCnt = 2;
+    int32_t kr = ik->callMethod(gCamConn, ASTON_CAM_SEL_REBOOT_REASON, in, 2, NULL, 0, out, &outCnt, NULL, NULL);
+    if (kr != 0 || outCnt < 2) {
+        return @{@"ok": @NO, @"step": @"call", @"kr": @(kr), @"out_cnt": @(outCnt)};
+    }
+    int64_t rc = (int64_t)out[0];
+    uint64_t info = out[1];
+    uint32_t before = (uint32_t)(info & 0xffu);
+    uint32_t after = (uint32_t)((info >> 8) & 0xffu);
+    uint32_t apidRaw = (uint32_t)((info >> 16) & 0xffffu);
+    int32_t apid = apidRaw == 0xffffu ? -1 : (int32_t)apidRaw;
+    uint32_t ownerRaw = (uint32_t)((info >> 32) & 0xffu);
+    int32_t owner = ownerRaw == 0xffu ? -1 : (int32_t)ownerRaw;
+    BOOL writable = ((info >> 40) & 0xffu) != 0;
+    BOOL armed = (after & 0xfeu) == 0x04u;
+    return @{
+        @"ok": @(rc == 0),
+        @"rc": @(rc),
+        @"action": @(action),
+        @"before": @(before),
+        @"after": @(after),
+        @"apid": @(apid),
+        @"owner": @(owner),
+        @"writable": @(writable),
+        @"armed": @(armed),
+    };
+}
+
 static NSDictionary *sl_cam_load_table_locked(uint32_t mode) {
     if (!mode || mode >= ASTON_CAM_MODE_COUNT) return nil;
     if (!gCamTables[mode]) {
@@ -1221,12 +1257,12 @@ static void sl_handle_client(int fd) {
         return;
     }
 
-    if (strncmp(hdr.path, "/api/camera/", 12) == 0) {
+    if (strncmp(hdr.path, "/api/camera/", 12) == 0 || strncmp(hdr.path, "/api/system/", 12) == 0) {
         struct sockaddr_in peer = {0};
         socklen_t length = sizeof(peer);
         if (getpeername(fd, (struct sockaddr *)&peer, &length) != 0 ||
             peer.sin_family != AF_INET || ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK) {
-            sl_send_json_obj(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"Use the on-device camera UI"});
+            sl_send_json_obj(fd, 403, "Forbidden", @{@"ok": @NO, @"error": @"Loopback access required"});
             close(fd);
             return;
         }
@@ -1548,6 +1584,59 @@ static void sl_handle_client(int fd) {
             res = gNativeOwner ? @{@"ok": @NO, @"step": @"busy"} : sl_cam_stop_locked();
         });
         sl_send_json_obj(fd, 200, "OK", res);
+        close(fd);
+        return;
+    }
+
+    if (strcmp(hdr.method, "GET") == 0 && strcmp(hdr.path, "/api/system/reboot-bootloader") == 0) {
+        __block NSDictionary *res = nil;
+        dispatch_sync(gOpQueue, ^{
+            res = sl_reboot_reason_locked(ASTON_REBOOT_ACT_PROBE);
+        });
+        sl_send_json_obj(fd, [res[@"ok"] boolValue] ? 200 : 500,
+                         [res[@"ok"] boolValue] ? "OK" : "Internal Server Error", res);
+        close(fd);
+        return;
+    }
+
+    if (strcmp(hdr.method, "POST") == 0 && strcmp(hdr.path, "/api/system/reboot-bootloader") == 0) {
+        char actBuf[32] = "arm";
+        char rebBuf[16] = "0";
+        (void)sideload_extract_query_param(hdr.query, "action", actBuf, sizeof(actBuf));
+        (void)sideload_extract_query_param(hdr.query, "reboot", rebBuf, sizeof(rebBuf));
+        uint32_t action = ASTON_REBOOT_ACT_ARM_BOOTLOADER;
+        if (strcmp(actBuf, "probe") == 0) {
+            action = ASTON_REBOOT_ACT_PROBE;
+        } else if (strcmp(actBuf, "arm") == 0) {
+            action = ASTON_REBOOT_ACT_ARM_BOOTLOADER;
+        } else if (strcmp(actBuf, "clear") == 0) {
+            action = ASTON_REBOOT_ACT_CLEAR;
+        } else {
+            sl_send_json_obj(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"unknown action"});
+            close(fd);
+            return;
+        }
+        BOOL wantReboot = (strcmp(rebBuf, "1") == 0 || strcmp(rebBuf, "true") == 0);
+        __block NSDictionary *res = nil;
+        dispatch_sync(gOpQueue, ^{
+            res = sl_reboot_reason_locked(action);
+        });
+        BOOL ok = [res[@"ok"] boolValue];
+        BOOL rebootScheduled = NO;
+        if (ok && wantReboot && action == ASTON_REBOOT_ACT_ARM_BOOTLOADER) {
+            typedef int (*sl_reboot_fn)(int);
+            sl_reboot_fn rebFn = (sl_reboot_fn)dlsym(RTLD_DEFAULT, "reboot");
+            if (rebFn) {
+                rebootScheduled = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)),
+                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    (void)rebFn(0);
+                });
+            }
+        }
+        NSMutableDictionary *mres = [res mutableCopy];
+        mres[@"reboot_scheduled"] = @(rebootScheduled);
+        sl_send_json_obj(fd, ok ? 200 : 500, ok ? "OK" : "Internal Server Error", mres);
         close(fd);
         return;
     }

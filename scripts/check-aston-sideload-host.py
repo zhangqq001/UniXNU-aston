@@ -92,10 +92,16 @@ static void test_http_and_validation(void) {
     const char *usb = "GET /api/camera/status HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n";
     const char *other = "GET /api/camera/frame.jpg HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://example.com\r\n\r\n";
     const char *lan = "POST /api/camera/start HTTP/1.1\r\nHost: 192.168.1.2:8787\r\n\r\n";
+    const char *sys_ok = "POST /api/system/reboot-bootloader?action=arm HTTP/1.1\r\nHost: 127.0.0.1:8787\r\n\r\n";
+    const char *sys_lan = "POST /api/system/reboot-bootloader HTTP/1.1\r\nHost: 192.168.1.2:8787\r\n\r\n";
+    const char *sys_origin = "GET /api/system/reboot-bootloader HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://example.com\r\n\r\n";
     assert(sideload_parse_http_header(local, strlen(local), &hdr, &off) == 1);
     assert(sideload_parse_http_header(usb, strlen(usb), &hdr, &off) == 1);
     assert(sideload_parse_http_header(other, strlen(other), &hdr, &off) == -1);
     assert(sideload_parse_http_header(lan, strlen(lan), &hdr, &off) == -1);
+    assert(sideload_parse_http_header(sys_ok, strlen(sys_ok), &hdr, &off) == 1);
+    assert(sideload_parse_http_header(sys_lan, strlen(sys_lan), &hdr, &off) == -1);
+    assert(sideload_parse_http_header(sys_origin, strlen(sys_origin), &hdr, &off) == -1);
 }
 
 static void test_streaming(const char *tmp_dir) {

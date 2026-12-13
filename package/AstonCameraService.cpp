@@ -17,6 +17,7 @@ extern "C" int aston_camera_cci_read16(uint16_t reg, uint16_t *val_out);
 extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamStatus *out);
 extern "C" int aston_camera_grab_frame(uint32_t timeout_ms, AstonCamFrameInfo *out);
 extern "C" int aston_camera_stop_stream(AstonCamStatus *out);
+extern "C" int aston_reboot_reason_ctl(uint32_t action, uint64_t *out_info);
 
 extern "C" { volatile int32_t aston_camera_service_state = 0; }
 
@@ -125,6 +126,17 @@ public:
                 return kIOReturnBadArgument;
             const int rc = aston_camera_stop_stream(static_cast<AstonCamStatus *>(args->structureOutput));
             return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        case ASTON_CAM_SEL_REBOOT_REASON: {
+            if (args->scalarInputCount != 2 || args->scalarOutputCount != 2 || !args->scalarOutput)
+                return kIOReturnBadArgument;
+            if (args->scalarInput[0] != ASTON_REBOOT_MAGIC || args->scalarInput[1] > static_cast<uint64_t>(ASTON_REBOOT_ACT_CLEAR))
+                return kIOReturnBadArgument;
+            uint64_t info = 0;
+            const int rc = aston_reboot_reason_ctl(static_cast<uint32_t>(args->scalarInput[1]), &info);
+            args->scalarOutput[0] = static_cast<uint64_t>(static_cast<int64_t>(rc));
+            args->scalarOutput[1] = info;
+            return kIOReturnSuccess;
         }
         default:
             return kIOReturnUnsupported;
