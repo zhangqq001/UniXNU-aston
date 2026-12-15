@@ -28,3 +28,4 @@ aston-display-window.patch
 aston-ios27-host-vm-info64.patch
 aston-vmm-present-proc-filter.patch
 aston-camera-overlay.patch
+aston-camera-self-vm-grant.patch

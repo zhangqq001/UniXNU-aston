@@ -1,0 +1,18 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -6288,5 +6288,14 @@
+ - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
+  if(!bytes)return nil;
++ if(length && (options&MTLResourceStorageModeMask)==MTLResourceStorageModeShared) {
++  NmbBuffer *sharedHandle=nmb_buffer_new(gDevice,length,options,nullptr);
++  void *sharedDst=sharedHandle?nmb_buffer_contents(sharedHandle):nullptr;
++  if(sharedDst && nmb_buffer_length(sharedHandle)>=length) {
++   memcpy(sharedDst,bytes,length);
++   NBBuffer *buffer=[NBBuffer new];buffer.handle=sharedHandle;buffer.options=options;return (id<MTLBuffer>)buffer;
++  }
++  if(sharedHandle)nmb_buffer_release(sharedHandle);
++ }
+  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options,bytes);
+  if(!handle){NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;return (id<MTLBuffer>)buffer;
