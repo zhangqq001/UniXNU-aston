@@ -4,7 +4,12 @@
 // shaders, and maps the three working CMIO sensors to Back Wide, Front, and Back Ultra Wide.
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <fcntl.h>
 #import <objc/runtime.h>
+#import <pthread.h>
+#import <stdarg.h>
+#import <time.h>
+#import <unistd.h>
 #import "AstonCameraIdentity.h"
 
 typedef void *(*GetDerivedStorage)(CFTypeRef);
@@ -63,6 +68,152 @@ static AstonCopyStreamsIMP gOrigCopyStreams = NULL;
 static AstonBackingInitIMP gOrigBackingInit = NULL;
 typedef int32_t (*AstonStreamSetter)(void *, SEL, CFStringRef, __unsafe_unretained id);
 static AstonStreamSetter gSetStreamProperty;
+
+typedef void (*AstonRenderSampleIMP)(void *, SEL, CFTypeRef, __unsafe_unretained id);
+typedef uint64_t (*AstonBufferID64IMP)(void *, SEL, CFTypeRef);
+typedef uint32_t (*AstonBufferID32IMP)(void *, SEL, CFTypeRef);
+typedef BOOL (*AstonGraphStopIMP)(void *, SEL, __unsafe_unretained id *);
+
+static AstonRenderSampleIMP gOrigStitcherRender = NULL;
+static AstonRenderSampleIMP gOrigImageQueueRender = NULL;
+static AstonBufferID64IMP gOrigBufferID64 = NULL;
+static AstonBufferID32IMP gOrigBufferID32 = NULL;
+static AstonGraphStopIMP gOrigGraphStop = NULL;
+
+typedef CFTypeRef (*AstonCMSampleGetBufFn)(CFTypeRef);
+typedef CFTypeRef (*AstonCVGetSurfaceFn)(CFTypeRef);
+typedef size_t (*AstonCVGetSizeFn)(CFTypeRef);
+typedef uint32_t (*AstonCVGetFmtFn)(CFTypeRef);
+typedef size_t (*AstonCVGetPlaneBprFn)(CFTypeRef, size_t);
+typedef uint32_t (*AstonSurfaceU32Fn)(CFTypeRef);
+typedef size_t (*AstonSurfaceSizeFn)(CFTypeRef);
+typedef size_t (*AstonSurfacePlaneSizeFn)(CFTypeRef, size_t);
+
+static AstonCMSampleGetBufFn gCMSampleGetImageBuf = NULL;
+static AstonCVGetSurfaceFn gCVGetIOSurface = NULL;
+static AstonCVGetSizeFn gCVGetWidth = NULL;
+static AstonCVGetSizeFn gCVGetHeight = NULL;
+static AstonCVGetFmtFn gCVGetPixFmt = NULL;
+static AstonCVGetSizeFn gCVGetPlanes = NULL;
+static AstonCVGetPlaneBprFn gCVGetBprPlane = NULL;
+static AstonSurfaceU32Fn gSurfGetID = NULL;
+static AstonSurfaceSizeFn gSurfGetWidth = NULL;
+static AstonSurfaceSizeFn gSurfGetHeight = NULL;
+static AstonSurfaceU32Fn gSurfGetFmt = NULL;
+static AstonSurfaceSizeFn gSurfGetPlanes = NULL;
+static AstonSurfacePlaneSizeFn gSurfGetBprPlane = NULL;
+
+static pthread_mutex_t gTraceLock = PTHREAD_MUTEX_INITIALIZER;
+static size_t gTraceBytes = 0;
+static const size_t kAstonTraceMaxBytes = 64u * 1024u;
+static NSString *gTracePath = nil;
+static uint64_t gTraceStartMs = 0;
+static unsigned gStitcherCalls = 0;
+static unsigned gIqCalls = 0;
+static unsigned gBufIdCalls = 0;
+
+static uint64_t aston_mono_ms(void) {
+    struct timespec ts = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+static void aston_trace(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void aston_trace(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSLog(@"[AstonCameraDevice] %@", msg);
+
+    pthread_mutex_lock(&gTraceLock);
+    if (!gTracePath) {
+        gTracePath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"aston-device-trace.log"];
+        gTraceStartMs = aston_mono_ms();
+        gTraceBytes = 0;
+        const char *p = gTracePath.fileSystemRepresentation;
+        if (p) {
+            int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) close(fd);
+        }
+    }
+    if (gTraceBytes < kAstonTraceMaxBytes && gTracePath) {
+        uint64_t dt = aston_mono_ms() - gTraceStartMs;
+        NSString *line = [NSString stringWithFormat:@"[%llu] %@\n", (unsigned long long)dt, msg];
+        const char *utf8 = line.UTF8String;
+        const char *p = gTracePath.fileSystemRepresentation;
+        if (utf8 && p) {
+            size_t len = strlen(utf8);
+            int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd >= 0) {
+                ssize_t w = write(fd, utf8, len);
+                if (w > 0) gTraceBytes += (size_t)w;
+                close(fd);
+            }
+        }
+    }
+    pthread_mutex_unlock(&gTraceLock);
+}
+
+static void aston_resolve_media_syms(void) {
+    gCMSampleGetImageBuf = (AstonCMSampleGetBufFn)dlsym(RTLD_DEFAULT, "CMSampleBufferGetImageBuffer");
+    gCVGetIOSurface = (AstonCVGetSurfaceFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetIOSurface");
+    gCVGetWidth = (AstonCVGetSizeFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
+    gCVGetHeight = (AstonCVGetSizeFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+    gCVGetPixFmt = (AstonCVGetFmtFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetPixelFormatType");
+    gCVGetPlanes = (AstonCVGetSizeFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetPlaneCount");
+    gCVGetBprPlane = (AstonCVGetPlaneBprFn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRowOfPlane");
+    gSurfGetID = (AstonSurfaceU32Fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetID");
+    gSurfGetWidth = (AstonSurfaceSizeFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+    gSurfGetHeight = (AstonSurfaceSizeFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+    gSurfGetFmt = (AstonSurfaceU32Fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+    gSurfGetPlanes = (AstonSurfaceSizeFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+    gSurfGetBprPlane = (AstonSurfacePlaneSizeFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRowOfPlane");
+}
+
+static NSString *aston_fourcc(uint32_t code) {
+    char c[5] = {
+        (char)((code >> 24) & 0xff),
+        (char)((code >> 16) & 0xff),
+        (char)((code >> 8) & 0xff),
+        (char)(code & 0xff),
+        0,
+    };
+    return [NSString stringWithUTF8String:c] ?: [NSString stringWithFormat:@"0x%08x", code];
+}
+
+static NSString *aston_describe_surface(CFTypeRef surf) {
+    if (!surf) return @"surf=nil";
+    uint32_t sid = gSurfGetID ? gSurfGetID(surf) : 0;
+    size_t w = gSurfGetWidth ? gSurfGetWidth(surf) : 0;
+    size_t h = gSurfGetHeight ? gSurfGetHeight(surf) : 0;
+    uint32_t fmt = gSurfGetFmt ? gSurfGetFmt(surf) : 0;
+    size_t planes = gSurfGetPlanes ? gSurfGetPlanes(surf) : 0;
+    size_t bpr0 = (gSurfGetBprPlane && planes > 0) ? gSurfGetBprPlane(surf, 0) : 0;
+    size_t bpr1 = (gSurfGetBprPlane && planes > 1) ? gSurfGetBprPlane(surf, 1) : 0;
+    return [NSString stringWithFormat:@"sid=%u %zux%zu fmt=%@ planes=%zu bpr=%zu/%zu",
+            sid, w, h, aston_fourcc(fmt), planes, bpr0, bpr1];
+}
+
+static NSString *aston_describe_sample(CFTypeRef sbuf) {
+    if (!sbuf || !gCMSampleGetImageBuf) return @"sbuf=nil";
+    CFTypeRef pb = gCMSampleGetImageBuf(sbuf);
+    if (!pb) return @"pb=nil";
+    size_t w = gCVGetWidth ? gCVGetWidth(pb) : 0;
+    size_t h = gCVGetHeight ? gCVGetHeight(pb) : 0;
+    uint32_t fmt = gCVGetPixFmt ? gCVGetPixFmt(pb) : 0;
+    size_t planes = gCVGetPlanes ? gCVGetPlanes(pb) : 0;
+    size_t bpr0 = (gCVGetBprPlane && planes > 0) ? gCVGetBprPlane(pb, 0) : 0;
+    size_t bpr1 = (gCVGetBprPlane && planes > 1) ? gCVGetBprPlane(pb, 1) : 0;
+    CFTypeRef surf = gCVGetIOSurface ? gCVGetIOSurface(pb) : NULL;
+    uint32_t sid = (surf && gSurfGetID) ? gSurfGetID(surf) : 0;
+    return [NSString stringWithFormat:@"%zux%zu fmt=%@ planes=%zu bpr=%zu/%zu surf=%u",
+            w, h, aston_fourcc(fmt), planes, bpr0, bpr1, sid];
+}
+
+static BOOL aston_should_log_frame(unsigned n) {
+    return n == 1 || n == 2 || n == 5 || n == 20 || n == 50 || (n % 250 == 0);
+}
 
 static NSString *aston_sym_str(const char *sym, NSString *fallback) {
     const void *const *ptr = (const void *const *)dlsym(RTLD_DEFAULT, sym);
@@ -189,10 +340,70 @@ static int32_t aston_set_stream_property(void *rawSelf, SEL cmd,
     unsigned removed;
     NSDictionary *outputs = aston_cmio_outputs(value, enabled, &removed);
     int32_t rc = gSetStreamProperty(rawSelf, cmd, key, outputs);
-    if (removed || rc)
-        NSLog(@"[AstonCameraDevice] outputs role=%ld enabled=%d omitted=0x%x rc=%d",
-              (long)role, enabled ? 1 : 0, removed, rc);
+    if (removed || rc) {
+        NSString *keysDesc = rc && [outputs isKindOfClass:[NSDictionary class]]
+            ? [[(NSDictionary *)outputs allKeys] componentsJoinedByString:@","] : @"";
+        aston_trace(@"outputs role=%ld enabled=%d omitted=0x%x rc=%d keys=%@",
+                    (long)role, enabled ? 1 : 0, removed, rc, keysDesc);
+    }
     return rc;
+}
+
+static void aston_stitcher_render_hook(
+    void *rawSelf, SEL _cmd, CFTypeRef sbuf, __unsafe_unretained id input) {
+    unsigned n = __atomic_add_fetch(&gStitcherCalls, 1, __ATOMIC_RELAXED);
+    uint64_t t0 = aston_mono_ms();
+    NSString *desc = aston_should_log_frame(n) ? aston_describe_sample(sbuf) : nil;
+    if (desc) aston_trace(@"stitcher.enter #%u %@", n, desc);
+    gOrigStitcherRender(rawSelf, _cmd, sbuf, input);
+    uint64_t dt = aston_mono_ms() - t0;
+    if (desc || dt > 200) aston_trace(@"stitcher.exit #%u dt=%llums", n, (unsigned long long)dt);
+}
+
+static void aston_imagequeue_render_hook(
+    void *rawSelf, SEL _cmd, CFTypeRef sbuf, __unsafe_unretained id input) {
+    unsigned n = __atomic_add_fetch(&gIqCalls, 1, __ATOMIC_RELAXED);
+    uint64_t t0 = aston_mono_ms();
+    BOOL logNow = aston_should_log_frame(n);
+    if (logNow) aston_trace(@"iq.enter #%u %@", n, aston_describe_sample(sbuf));
+    gOrigImageQueueRender(rawSelf, _cmd, sbuf, input);
+    uint64_t dt = aston_mono_ms() - t0;
+    if (logNow || dt > 200) aston_trace(@"iq.exit #%u dt=%llums", n, (unsigned long long)dt);
+}
+
+static uint64_t aston_buffer_id64_hook(void *rawSelf, SEL _cmd, CFTypeRef surf) {
+    unsigned n = __atomic_add_fetch(&gBufIdCalls, 1, __ATOMIC_RELAXED);
+    uint64_t t0 = aston_mono_ms();
+    BOOL logNow = (n <= 16 || (n % 250 == 0));
+    if (logNow) aston_trace(@"bufid64.enter #%u %@", n, aston_describe_surface(surf));
+    uint64_t bid = gOrigBufferID64(rawSelf, _cmd, surf);
+    uint64_t dt = aston_mono_ms() - t0;
+    if (logNow || dt > 200) {
+        aston_trace(@"bufid64.exit #%u bid=0x%llx dt=%llums", n, (unsigned long long)bid, (unsigned long long)dt);
+    }
+    return bid;
+}
+
+static uint32_t aston_buffer_id32_hook(void *rawSelf, SEL _cmd, CFTypeRef surf) {
+    unsigned n = __atomic_add_fetch(&gBufIdCalls, 1, __ATOMIC_RELAXED);
+    uint64_t t0 = aston_mono_ms();
+    BOOL logNow = (n <= 16 || (n % 250 == 0));
+    if (logNow) aston_trace(@"bufid32.enter #%u %@", n, aston_describe_surface(surf));
+    uint32_t bid = gOrigBufferID32(rawSelf, _cmd, surf);
+    uint64_t dt = aston_mono_ms() - t0;
+    if (logNow || dt > 200) {
+        aston_trace(@"bufid32.exit #%u bid=0x%x dt=%llums", n, bid, (unsigned long long)dt);
+    }
+    return bid;
+}
+
+static BOOL aston_graph_stop_hook(void *rawSelf, SEL _cmd, __unsafe_unretained id *outErr) {
+    uint64_t t0 = aston_mono_ms();
+    aston_trace(@"graph.stop.enter");
+    BOOL ok = gOrigGraphStop(rawSelf, _cmd, outErr);
+    uint64_t dt = aston_mono_ms() - t0;
+    aston_trace(@"graph.stop.exit ok=%d dt=%llums", ok ? 1 : 0, (unsigned long long)dt);
+    return ok;
 }
 
 static void *aston_copy_streams_hook(
@@ -277,11 +488,17 @@ static void aston_install_hooks(void) {
                 gAstonUUIDs[i] = aston_camera_id(kAstonRoles[i].mode, 0).UUIDString;
             }
 
+            aston_resolve_media_syms();
+
             BOOL portraitOK = NO;
             BOOL sdofOK = NO;
             BOOL devInitOK = NO;
             BOOL copyStreamsOK = NO;
             BOOL backingInitOK = NO;
+            BOOL stitcherOK = NO;
+            BOOL iqRenderOK = NO;
+            BOOL bufIdOK = NO;
+            BOOL graphStopOK = NO;
 
             Class rendererCls = NSClassFromString(@"BWCoreImageFilterRenderer");
             if (rendererCls) {
@@ -327,6 +544,56 @@ static void aston_install_hooks(void) {
             }
             NSLog(@"[AstonCameraDevice] CMIO output adapter=%d", gSetStreamProperty != NULL);
 
+            Class stitcherCls = NSClassFromString(@"BWPreviewStitcherNode");
+            if (stitcherCls) {
+                Method m = class_getInstanceMethod(
+                    stitcherCls, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
+                const char *enc = m ? method_getTypeEncoding(m) : NULL;
+                if (m && method_getNumberOfArguments(m) == 4 && enc && enc[0] == 'v') {
+                    gOrigStitcherRender = (AstonRenderSampleIMP)method_setImplementation(
+                        m, (IMP)aston_stitcher_render_hook);
+                    stitcherOK = (gOrigStitcherRender != NULL);
+                }
+            }
+
+            Class iqCls = NSClassFromString(@"BWImageQueueSinkNode");
+            if (iqCls) {
+                Method mRender = class_getInstanceMethod(
+                    iqCls, NSSelectorFromString(@"renderSampleBuffer:forInput:"));
+                const char *encRender = mRender ? method_getTypeEncoding(mRender) : NULL;
+                if (mRender && method_getNumberOfArguments(mRender) == 4 && encRender && encRender[0] == 'v') {
+                    gOrigImageQueueRender = (AstonRenderSampleIMP)method_setImplementation(
+                        mRender, (IMP)aston_imagequeue_render_hook);
+                    iqRenderOK = (gOrigImageQueueRender != NULL);
+                }
+                Method mBufId = class_getInstanceMethod(
+                    iqCls, NSSelectorFromString(@"_bufferIDForSurface:"));
+                const char *encBufId = mBufId ? method_getTypeEncoding(mBufId) : NULL;
+                if (mBufId && method_getNumberOfArguments(mBufId) == 3 && encBufId) {
+                    if (encBufId[0] == 'Q' || encBufId[0] == 'q' || encBufId[0] == 'L' || encBufId[0] == 'l') {
+                        gOrigBufferID64 = (AstonBufferID64IMP)method_setImplementation(
+                            mBufId, (IMP)aston_buffer_id64_hook);
+                        bufIdOK = (gOrigBufferID64 != NULL);
+                    } else if (encBufId[0] == 'I' || encBufId[0] == 'i') {
+                        gOrigBufferID32 = (AstonBufferID32IMP)method_setImplementation(
+                            mBufId, (IMP)aston_buffer_id32_hook);
+                        bufIdOK = (gOrigBufferID32 != NULL);
+                    }
+                }
+            }
+
+            Class graphCls = NSClassFromString(@"BWGraph");
+            if (graphCls) {
+                Method mStop = class_getInstanceMethod(graphCls, NSSelectorFromString(@"stop:"));
+                const char *encStop = mStop ? method_getTypeEncoding(mStop) : NULL;
+                if (mStop && method_getNumberOfArguments(mStop) == 3 && encStop &&
+                    (encStop[0] == 'B' || encStop[0] == 'c')) {
+                    gOrigGraphStop = (AstonGraphStopIMP)method_setImplementation(
+                        mStop, (IMP)aston_graph_stop_hook);
+                    graphStopOK = (gOrigGraphStop != NULL);
+                }
+            }
+
             Class backingCls = NSClassFromString(@"FigCaptureSourceBacking");
             if (backingCls) {
                 Method mBackingInit = class_getInstanceMethod(
@@ -339,9 +606,10 @@ static void aston_install_hooks(void) {
                 }
             }
 
-            NSLog(@"[AstonCameraDevice] hooks portrait=%d sdof=%d devInit=%d copyStreams=%d backingInit=%d",
-                  portraitOK ? 1 : 0, sdofOK ? 1 : 0, devInitOK ? 1 : 0,
-                  copyStreamsOK ? 1 : 0, backingInitOK ? 1 : 0);
+            aston_trace(@"hooks portrait=%d sdof=%d devInit=%d copyStreams=%d backingInit=%d stitch=%d iq=%d bufId=%d stop=%d",
+                        portraitOK ? 1 : 0, sdofOK ? 1 : 0, devInitOK ? 1 : 0,
+                        copyStreamsOK ? 1 : 0, backingInitOK ? 1 : 0,
+                        stitcherOK ? 1 : 0, iqRenderOK ? 1 : 0, bufIdOK ? 1 : 0, graphStopOK ? 1 : 0);
         }
     });
 }

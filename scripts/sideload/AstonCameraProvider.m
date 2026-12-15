@@ -48,6 +48,20 @@ static void stage(NSString *phase, unsigned mode, unsigned frames) {
     report(ASTON_PROVIDER_STATUS, @{@"phase":phase, @"mode":@(mode), @"frames":@(frames), @"pid":@(getpid())});
 }
 
+static void stageDetails(NSString *phase, unsigned mode, unsigned frames,
+                         NSUInteger activeIndex, unsigned poolHits, unsigned poolWaits, uint32_t surfaceId) {
+    report(ASTON_PROVIDER_STATUS, @{
+        @"phase": phase,
+        @"mode": @(mode),
+        @"frames": @(frames),
+        @"pid": @(getpid()),
+        @"activeIndex": @(activeIndex),
+        @"poolHits": @(poolHits),
+        @"poolWaits": @(poolWaits),
+        @"surfaceId": @(surfaceId),
+    });
+}
+
 static NSString *symbol(const char *key) {
     NSString *__unsafe_unretained *ptr = (NSString *__unsafe_unretained *)dlsym(RTLD_DEFAULT, key);
     return ptr ? *ptr : nil;
@@ -109,8 +123,19 @@ static CVReturn createPreviewBuffer(size_t w, size_t h, OSType code, CVPixelBuff
         CVPixelBufferGetPlaneCount(b) == 2 &&
         CVPixelBufferGetWidthOfPlane(b, 0) == w && CVPixelBufferGetHeightOfPlane(b, 0) == h &&
         CVPixelBufferGetWidthOfPlane(b, 1) == w / 2 && CVPixelBufferGetHeightOfPlane(b, 1) == h / 2 &&
-        CVPixelBufferGetBytesPerRowOfPlane(b, 0) >= w && CVPixelBufferGetBytesPerRowOfPlane(b, 1) >= w)
+        CVPixelBufferGetBytesPerRowOfPlane(b, 0) >= w && CVPixelBufferGetBytesPerRowOfPlane(b, 1) >= w) {
+        IOSurfaceRef s = CVPixelBufferGetIOSurface(b);
+        IOSurfaceSetValue(s, CFSTR("IOSurfaceYCbCrMatrix"), CFSTR("ITU_R_601_4"));
+        IOSurfaceSetValue(s, CFSTR("IOSurfaceColorPrimaries"), CFSTR("ITU_R_709_2"));
+        IOSurfaceSetValue(s, CFSTR("IOSurfaceTransferFunction"), CFSTR("ITU_R_709_2"));
+        CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                              kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(b, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                              kCVAttachmentMode_ShouldPropagate);
+        CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+                              kCVAttachmentMode_ShouldPropagate);
         return kCVReturnSuccess;
+    }
     if (b) CVPixelBufferRelease(b);
     *result = NULL;
     return rc ? rc : kCVReturnInvalidPixelBufferAttributes;
@@ -347,8 +372,15 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
     return ok;
 }
 
+enum { kAstonPoolSize = 6 };
+
 @interface StreamSource : NSObject {
     CMVideoFormatDescriptionRef _desc[2];
+    CMVideoFormatDescriptionRef _bufDesc[2];
+    CVPixelBufferRef _pool[2][kAstonPoolSize];
+    unsigned _poolCursor[2];
+    unsigned _poolHits, _poolWaits;
+    uint32_t _lastSurfaceId;
     NSMutableData *_bgraScratch;
     NSUInteger _activeIndex;
     CMTime _frameDuration;
@@ -382,7 +414,17 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
     NSMutableArray *list = [NSMutableArray arrayWithCapacity:2];
     Class fmtCls = NSClassFromString(@"CMIOExtensionStreamFormat");
     for (unsigned i = 0; i < 2; ++i) {
-        if (CMVideoFormatDescriptionCreate(NULL, pixTypes[i], w, h, NULL, &_desc[i]) || !_desc[i]) {
+        NSDictionary *ext = @{
+            (__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix:
+                (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4,
+            (__bridge NSString *)kCMFormatDescriptionExtension_ColorPrimaries:
+                (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+            (__bridge NSString *)kCMFormatDescriptionExtension_TransferFunction:
+                (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+            (__bridge NSString *)kCMFormatDescriptionExtension_FullRangeVideo: @(i == 0),
+        };
+        if (CMVideoFormatDescriptionCreate(NULL, pixTypes[i], w, h, (__bridge CFDictionaryRef)ext, &_desc[i]) ||
+            !_desc[i]) {
             return nil;
         }
         id fmt = [[fmtCls alloc] initWithFormatDescription:_desc[i]
@@ -403,7 +445,26 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
     _formats = [list copy];
     return self;
 }
+- (void)releasePools {
+    for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned j = 0; j < kAstonPoolSize; ++j) {
+            if (_pool[i][j]) {
+                CVPixelBufferRelease(_pool[i][j]);
+                _pool[i][j] = NULL;
+            }
+        }
+        _poolCursor[i] = 0;
+        if (_bufDesc[i]) {
+            CFRelease(_bufDesc[i]);
+            _bufDesc[i] = NULL;
+        }
+    }
+    _poolHits = 0;
+    _poolWaits = 0;
+    _lastSurfaceId = 0;
+}
 - (void)dealloc {
+    [self releasePools];
     for (unsigned i = 0; i < 2; ++i) {
         if (_desc[i]) CFRelease(_desc[i]);
     }
@@ -449,6 +510,38 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
     if (!allowed) stage(@"client-denied", _mode, 0);
     return allowed;
 }
+- (CVPixelBufferRef)acquirePooledBuffer:(NSUInteger)idx
+                                   width:(size_t)w
+                                  height:(size_t)h
+                                  format:(OSType)pixFmt
+                                errorOut:(CVReturn *)errOut {
+    if (errOut) *errOut = kCVReturnSuccess;
+    unsigned start = _poolCursor[idx] % kAstonPoolSize;
+    for (unsigned step = 0; step < kAstonPoolSize; ++step) {
+        unsigned slot = (start + step) % kAstonPoolSize;
+        CVPixelBufferRef buf = _pool[idx][slot];
+        if (!buf) {
+            CVReturn rc = createPreviewBuffer(w, h, pixFmt, &buf);
+            if (rc || !buf) {
+                if (errOut) *errOut = rc ? rc : kCVReturnAllocationFailed;
+                return NULL;
+            }
+            _pool[idx][slot] = buf;
+            _poolCursor[idx] = (slot + 1u) % kAstonPoolSize;
+            return CVPixelBufferRetain(buf);
+        }
+        IOSurfaceRef surf = CVPixelBufferGetIOSurface(buf);
+        if (surf && !IOSurfaceIsInUse(surf)) {
+            ++_poolHits;
+            _poolCursor[idx] = (slot + 1u) % kAstonPoolSize;
+            return CVPixelBufferRetain(buf);
+        }
+    }
+    ++_poolWaits;
+    CVPixelBufferRef fallback = _pool[idx][start];
+    _poolCursor[idx] = (start + 1u) % kAstonPoolSize;
+    return fallback ? CVPixelBufferRetain(fallback) : NULL;
+}
 - (BOOL)deliver {
     NSUInteger idx = _activeIndex < 2 ? _activeIndex : 0;
     BOOL videoRange = (idx == 1);
@@ -456,22 +549,30 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
         ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(_desc[idx]);
-    CVPixelBufferRef pixels = NULL;
-    CVReturn rc = createPreviewBuffer(dims.width, dims.height, pixFmt, &pixels);
-    if (rc) {
+    CVReturn rc = kCVReturnSuccess;
+    CVPixelBufferRef pixels = [self acquirePooledBuffer:idx
+                                                  width:(size_t)dims.width
+                                                 height:(size_t)dims.height
+                                                 format:pixFmt
+                                               errorOut:&rc];
+    if (!pixels) {
         NSLog(@"[AstonCamera] NV12 allocation failed mode=%u rc=%d", _mode, rc);
-        stage(@"surface-failed", _mode, _frames);
+        stageDetails(@"surface-failed", _mode, _frames, idx, _poolHits, _poolWaits, _lastSurfaceId);
         return NO;
     }
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(pixels);
+    if (surf) _lastSurfaceId = IOSurfaceGetID(surf);
     CMSampleBufferRef sample = NULL;
     BOOL sent = NO;
     if (receiveBiPlanarNV12(_fd, (uint8_t *)_bgraScratch.mutableBytes, _bgraScratch.length,
                             pixels, videoRange)) {
-        CMVideoFormatDescriptionRef bufDesc = NULL;
-        CMVideoFormatDescriptionRef useDesc = _desc[idx];
-        if (!CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &bufDesc) && bufDesc) {
-            useDesc = bufDesc;
+        if (!_bufDesc[idx]) {
+            CMVideoFormatDescriptionRef created = NULL;
+            if (!CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &created) && created) {
+                _bufDesc[idx] = created;
+            }
         }
+        CMVideoFormatDescriptionRef useDesc = _bufDesc[idx] ? _bufDesc[idx] : _desc[idx];
         CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
         CMSampleTimingInfo timing = {delivery_duration(), now, kCMTimeInvalid};
         OSStatus sampleRC = CMSampleBufferCreateReadyWithImageBuffer(NULL, pixels, useDesc, &timing, &sample);
@@ -480,14 +581,15 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
             [_stream sendSampleBuffer:sample discontinuity:0 hostTimeInNanoseconds:ns.value];
             sent = YES;
             ++_frames;
-            if (_frames == 1 || _frames % 50 == 0) stage(@"streaming", _mode, _frames);
+            if (_frames == 1 || _frames % 50 == 0) {
+                stageDetails(@"streaming", _mode, _frames, idx, _poolHits, _poolWaits, _lastSurfaceId);
+            }
         } else {
             NSLog(@"[AstonCamera] NV12 sample failed mode=%u rc=%d", _mode, (int)sampleRC);
-            stage(@"sample-failed", _mode, _frames);
+            stageDetails(@"sample-failed", _mode, _frames, idx, _poolHits, _poolWaits, _lastSurfaceId);
         }
-        if (bufDesc) CFRelease(bufDesc);
     } else {
-        stage(@"pixels-failed", _mode, _frames);
+        stageDetails(@"pixels-failed", _mode, _frames, idx, _poolHits, _poolWaits, _lastSurfaceId);
     }
     CVPixelBufferRelease(pixels);
     if (sample) CFRelease(sample);
@@ -496,6 +598,7 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
 - (void)closeOnWorker {
     if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
     if (_fd >= 0) { close(_fd); _fd = -1; }
+    [self releasePools];
     _clients = 0;
 }
 - (BOOL)startStreamAndReturnError:(NSError **)error {

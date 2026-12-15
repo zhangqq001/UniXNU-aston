@@ -1407,6 +1407,8 @@ RuntimeEngine gEngine;
 
 void captureWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "aston-cam-cap");
+    uint64_t lastFrameNs = nowNs();
+    uint64_t lastKickNs = lastFrameNs;
     while (true) {
         IOLockLock(gEngine.lock);
         const bool keepGoing = gEngine.streaming && !gEngine.stopRequested;
@@ -1418,14 +1420,16 @@ void captureWorker(void *, wait_result_t) {
         uint32_t irqSnap = 0;
         if (gEngine.camss.pollCsidBufDone(irqSnap)) {
             const uint32_t nextIdx = curIdx ^ 1u;
-            // Program alternate buffer for next frame immediately
-            cacheRange(gEngine.bufVirt[nextIdx], bytes, 1);
+            // Program the alternate DMA address before invalidating/sampling the finished frame
+            // so the VFE shadow registers latch cleanly inside the active frame blanking window.
             gEngine.camss.updateVfeAddr(gEngine.bufPhys[nextIdx]);
 
             cacheRange(gEngine.bufVirt[curIdx], bytes, 2);
             uint32_t nz = 0, h = 0;
             sampleBufferStats(gEngine.bufVirt[curIdx], bytes, nz, h);
             const uint64_t ts = nowNs();
+            lastFrameNs = ts;
+            lastKickNs = ts;
 
             IOLockLock(gEngine.lock);
             gEngine.activeWriteIdx = nextIdx;
@@ -1437,12 +1441,19 @@ void captureWorker(void *, wait_result_t) {
             gEngine.csidIrqLast = irqSnap;
             IOLockWakeup(gEngine.lock, &gEngine.latestSeq, false);
             IOLockUnlock(gEngine.lock);
-        } else if (irqSnap) {
-            IOLockLock(gEngine.lock);
-            gEngine.csidIrqLast = irqSnap;
-            IOLockUnlock(gEngine.lock);
+        } else {
+            const uint64_t now = nowNs();
+            if (irqSnap) {
+                IOLockLock(gEngine.lock);
+                gEngine.csidIrqLast = irqSnap;
+                IOLockUnlock(gEngine.lock);
+            }
+            if ((now - lastFrameNs) > 180000000ULL && (now - lastKickNs) > 180000000ULL) {
+                gEngine.camss.updateVfeAddr(gEngine.bufPhys[curIdx]);
+                lastKickNs = now;
+            }
         }
-        IOSleep(2);
+        IOSleep(1);
     }
 
     IOLockLock(gEngine.lock);
