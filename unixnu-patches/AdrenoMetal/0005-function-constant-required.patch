@@ -1,0 +1,14 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -1891,8 +1891,10 @@
+ @property(nonatomic) MTLDataType type;
+ @property(nonatomic) NSUInteger index;
+ @property(nonatomic,getter=isRequired) BOOL required;
++- (BOOL)required;
+ @end
+ @implementation NBFunctionConstant
++- (BOOL)required { return [self isRequired]; }
+ @end
+ @interface NBFunctionAttribute : NSObject
+ @property(nonatomic,copy) NSString *name;

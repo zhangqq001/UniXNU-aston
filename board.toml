@@ -198,6 +198,10 @@ FORCE_SOFTWARE_RENDERER = "0"
 CI_ENABLE_METAL_GPU = "1"
 CI_ENABLE_MPS = "0"
 
+# CCPortrait SDOF prewarm aborts the capture service before it can keep a session alive.
+[payload.runtime.launchd_job_environment."com.apple.cameracaptured"]
+CI_SKIP_PREWARMING_SDOF_RENDERING = "1"
+
 [payload.install]
 title = "Install and boot"
 confirm = "ERASE all iOS user data and install again?"

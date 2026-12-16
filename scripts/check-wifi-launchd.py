@@ -81,19 +81,23 @@ with tempfile.TemporaryDirectory() as td:
         pass
     else:
         raise AssertionError('existing job accepted')
-    # Verify the board's iPadOS 27 per-job settings against the actual OS cache.
+    # Compare the entire merged iOS cache, including pre-existing job variables.
     with (root / 'board.toml').open('rb') as stream:
         overrides = tomllib.load(stream)['payload']['runtime']['launchd_job_environment']
     icon_label = 'com.apple.iconservices.iconservicesagent'
-    assert overrides == {icon_label: {'FORCE_SOFTWARE_RENDERER': '0', 'CI_ENABLE_METAL_GPU': '0'}}
-    profile_cache = work / 'icon.plist'
+    assert overrides == {
+        icon_label: {'FORCE_SOFTWARE_RENDERER': '0', 'CI_ENABLE_METAL_GPU': '1', 'CI_ENABLE_MPS': '0'},
+        'com.apple.cameracaptured': {'CI_SKIP_PREWARMING_SDOF_RENDERING': '1'},
+    }
+    profile_cache = work / 'profile.plist'
     module.merge_launchd_cache(source, daemons, profile_cache, overrides)
     profile = plistlib.loads(profile_cache.read_bytes())
     assert profile['LaunchDaemons'].pop(key) == job
-    icon_key = '/System/Library/LaunchDaemons/' + icon_label + '.plist'
-    for name, value in overrides[icon_label].items():
-        assert profile['LaunchDaemons'][icon_key]['EnvironmentVariables'].pop(name) == value
-    assert profile == original
+    expected = plistlib.loads(source.read_bytes())
+    for label, values in overrides.items():
+        target, = (item for item in expected['LaunchDaemons'].values() if item.get('Label') == label)
+        target.setdefault('EnvironmentVariables', {}).update(values)
+    assert profile == expected
     try:
         module.merge_launchd_cache(source, daemons, work / 'bad.plist', {'missing.job': {'MODE': '1'}})
     except ValueError:
