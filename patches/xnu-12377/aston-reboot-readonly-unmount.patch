@@ -4,10 +4,10 @@
  	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
  		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
  		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
-+	} else if (!uip->u_only_non_system && (mp->mnt_flag & MNT_RDONLY)) {
++	} else if (mp->mnt_flag & MNT_RDONLY) {
 +		/*
-+		 * aston: the last pass leaves read-only volumes mounted. They have nothing to write back, and reclaiming the sealed
-+		 * OS volume under the SystemOS union releases a parent vnode that is already dead (vnode_rele_ext: usecount -ve).
++		 * aston: launchd still uses the SystemOS shared cache during shutdown. Keep read-only mounts in both passes.
++		 * The union at / is visited before the root filesystem. Writable Data still follows the normal unmount path.
 +		 */
 +		printf("unmount(%d) %s skipped (read-only)\n", uip->u_only_non_system, mntname);
 +		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
