@@ -25,6 +25,7 @@ code = r"""
 #include "AstonCameraColor.h"
 #include "AstonCameraGuard.h"
 #include "AstonCameraFrame.h"
+#include "AstonCameraPreview.h"
 #include <unistd.h>
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
@@ -229,10 +230,89 @@ static void testStreamGuard() {
     assert(aston_camera_poll(&prefer, 0, 0) == AstonContinue);
     assert(aston_camera_poll(&prefer, 0, 0) == AstonClose);
 }
+// Synthetic 8x8 RAW10 with four solid quadrants. Check both ranges,
+// Bayer ordering, row splitting, front rotation and interleaved Cb/Cr.
+static void testPreview() {
+    for (unsigned mode : {1u, 2u, 3u}) {
+        AstonCamStartReq req = {};
+        req.mode = mode;
+        req.width = req.height = 8;
+        req.stride = 10;
+        uint8_t raw[80] = {};
+        const unsigned channels[][4] = {{2, 1, 1, 0}, {1, 2, 0, 1}, {0, 1, 1, 2}};
+        for (unsigned y = 0; y < 8; ++y) {
+            for (unsigned x = 0; x < 8; ++x) {
+                unsigned color = (y / 4) * 2 + x / 4;
+                if (color != channels[mode - 1][(y % 2) * 2 + x % 2]) continue;
+                raw[y * 10 + (x / 4) * 5 + x % 4] = 255;
+                raw[y * 10 + (x / 4) * 5 + 4] |= 3u << ((x % 4) * 2);
+            }
+        }
+        AstonPreviewLUT lut = {};
+        lut.r[1023] = lut.g[1023] = lut.b[1023] = 255;
+        for (int video : {0, 1}) {
+            uint8_t dst[26] = {};
+            dst[0] = dst[25] = 42;
+            aston_preview_rows(raw, &req, &lut, video, dst + 1, 1, 2);
+            aston_preview_rows(raw, &req, &lut, video, dst + 1, 0, 1);
+            const uint8_t full[] = {77, 149, 29, 0, 85, 255, 43, 21, 255, 107, 128, 128};
+            const uint8_t limited[] = {82, 144, 41, 16, 90, 240, 54, 34, 240, 110, 128, 128};
+            auto expected = video ? limited : full;
+            for (unsigned i = 0; i < 16; ++i) {
+                unsigned tile = (i / 8) * 2 + (i % 4) / 2;
+                assert(dst[1 + i] == expected[mode == 2 ? 3 - tile : tile]);
+            }
+            for (unsigned i = 0; i < 8; ++i)
+                assert(dst[17 + i] == expected[4 + (mode == 2 ? 6 - (i & ~1u) + i % 2 : i)]);
+            assert(dst[0] == 42 && dst[25] == 42);
+        }
+        uint8_t tone[1024];
+        for (unsigned i = 0; i < 1024; ++i) tone[i] = i >> 2;
+        AstonPreviewGains gains = {};
+        for (uint8_t &v : raw) v = 0;
+        assert(aston_preview_lut(raw, &req, tone, &gains, &lut) == 0);
+        assert(gains.digital == (mode == 2 ? 3072u : 1024u));
+        assert(!lut.g[64] && lut.r[1023] == 255 && lut.b[1023] == 255);
+    }
+}
+
+static void testFrontExposure() {
+    const unsigned kMin = 64, kMax = 2960;
+    for (unsigned lines : {kMin, 1000u, kMax}) {
+        for (unsigned green : {128u, 152u, 176u})
+            assert(aston_front_lines(lines, green) == lines);
+    }
+    auto step = [](unsigned lines, unsigned green) {
+        unsigned next = aston_front_lines(lines, green);
+        assert(next >= kMin && next <= kMax);
+        assert(next <= lines * 2u && next >= lines / 2u);
+        return next;
+    };
+    assert(step(1000, 127) > 1000 && step(1000, 0) > 1000);
+    assert(step(1000, 177) < 1000 && step(1000, 1023) < 1000);
+    assert(step(kMin, 0) <= kMin * 2u && step(kMax, 0) == kMax);
+    assert(step(kMax, 1023) >= kMax / 2u && step(kMin, 1023) == kMin);
+    unsigned dark = kMin;
+    for (int i = 0; i < 4096 && aston_front_lines(dark, 0) != dark; ++i) {
+        unsigned next = step(dark, 0);
+        assert(next >= dark);
+        dark = next;
+    }
+    assert(aston_front_lines(dark, 0) == dark && dark <= kMax);
+    unsigned bright = kMax;
+    for (int i = 0; i < 4096 && aston_front_lines(bright, 1023) != bright; ++i) {
+        unsigned next = step(bright, 1023);
+        assert(next <= bright);
+        bright = next;
+    }
+    assert(aston_front_lines(bright, 1023) == bright && bright >= kMin);
+}
 int main() {
     testColor();
     testStreamGuard();
     testFrameHistory();
+    testFrontExposure();
+    testPreview();
     assert(aston_camera_retry_ticks(0) == 0);
     for (unsigned n = 1; n <= 5; ++n) assert(aston_camera_retry_ticks(n) == (1u << (n - 1)));
     assert(aston_camera_retry_ticks(6) == 19 && aston_camera_retry_ticks(UINT32_MAX) == 19);
@@ -255,19 +335,30 @@ int main() {
     assert(!aston_nv12_layout(0, 768, &planes));
     assert(!aston_nv12_layout(815, 612, &planes));
     assert(!aston_nv12_layout(576, 431, &planes));
-    assert(!aston_nv12_layout(1026, 768, &planes));
-    assert(!aston_nv12_layout(1024, 768, nullptr));
+    assert(!aston_nv12_layout(2050, 1536, &planes));
+    assert(!aston_nv12_layout(2048, 1538, &planes));
+    assert(!aston_nv12_layout(2048, 1536, nullptr));
+    size_t previewW = 7, previewH = 7;
+    assert(!aston_preview_size(0, &previewW, &previewH));
+    assert(!aston_preview_size(ASTON_CAM_MODE_COUNT, &previewW, &previewH));
+    assert(!aston_preview_size(99, &previewW, &previewH));
+    assert(!aston_preview_size(1, nullptr, &previewH));
+    assert(!aston_preview_size(1, &previewW, nullptr));
     for (unsigned mode = 1; mode < ASTON_CAM_MODE_COUNT; ++mode) {
-        AstonCamStartReq raw = {};
-        assert(aston_cam_layout(mode, &raw));
-        size_t w = raw.width / 4, h = raw.height / 4;
+        size_t w = 0, h = 0;
+        assert(aston_preview_size(mode, &w, &h));
+        assert((mode == 1 && w == 2048 && h == 1536) ||
+               (mode == 2 && w == 1152 && h == 864) ||
+               (mode == 3 && w == 1632 && h == 1224));
+        assert(w <= 2048 && h <= 1536 && !(w & 1) && !(h & 1));
         assert(aston_nv12_layout(w, h, &planes));
         assert(planes.row >= w && planes.row - w < 128 && !(planes.row % 128));
         assert(!(planes.uvOffset % 16384) && !(planes.bytes % 16384));
         assert(planes.uvOffset >= planes.row * h);
         assert(planes.bytes >= planes.uvOffset + planes.row * h / 2);
-        assert(planes.bytes <= 1179648);
+        assert(planes.bytes <= 4718592);
     }
+    assert(aston_nv12_layout(2048, 1536, &planes) && planes.bytes == 4718592);
     for (unsigned gpio : {104, 120, 208, 209, 112, 117}) {
         for (uint32_t original : {0x001u, 0x801u, 0x1801u}) {
             Pin pin;
@@ -363,4 +454,4 @@ with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
                     "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package", "-I", ROOT / "scripts/sideload",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 and NV12 layouts, preview changes, stream guards, DMA reuse, 12 buffer failures and status ABI OK")
+print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 to NV12 conversion, front exposure, preview changes, stream guards, DMA reuse, 12 buffer failures and status ABI OK")

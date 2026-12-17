@@ -161,12 +161,12 @@ static CVReturn createPreviewBuffer(size_t w, size_t h, OSType code, CVPixelBuff
 static NSArray *probeBuffers(void) {
     NSMutableArray *checks = [NSMutableArray array];
     for (unsigned mode = 1; mode < ASTON_CAM_MODE_COUNT; ++mode) {
-        AstonCamStartReq raw;
-        if (!aston_cam_layout(mode, &raw)) continue;
+        size_t w, h;
+        if (!aston_preview_size(mode, &w, &h)) continue;
         for (NSNumber *sub in @[@(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
                                 @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)]) {
             CVPixelBufferRef pixels = NULL;
-            CVReturn rc = createPreviewBuffer(raw.width / 4, raw.height / 4, sub.unsignedIntValue, &pixels);
+            CVReturn rc = createPreviewBuffer(w, h, sub.unsignedIntValue, &pixels);
             if (!rc) {
                 rc = CVPixelBufferLockBaseAddress(pixels, 0);
                 if (!rc) {
@@ -256,12 +256,8 @@ static void property(NSObject *target, const char *name, id value) {
 
 static CMTime min_duration(void) { return CMTimeMake(1, 30); }
 static CMTime max_duration(void) { return CMTimeMake(1, 1); }
-enum { kDeliveryFPS = 15 };
+enum { kDeliveryFPS = 20 };
 static CMTime delivery_duration(void) { return CMTimeMake(1, kDeliveryFPS); }
-
-static inline uint8_t clamp_u8(int v) {
-    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
 
 // The camera daemon can keep a CMIO subscription open after the stock
 // viewfinder closes. Observe only whether that app is visible and retain
@@ -347,15 +343,15 @@ static BOOL readExactBytes(int fd, uint8_t *dst, size_t total) {
     return YES;
 }
 
-static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
+static BOOL receiveBiPlanarNV12(int fd, uint8_t *nv12Scratch, size_t scratchLen,
                                 CVPixelBufferRef pixels, BOOL videoRange, uint32_t *luma, unsigned *repairs) {
     size_t w = CVPixelBufferGetWidth(pixels);
     size_t h = CVPixelBufferGetHeight(pixels);
-    size_t needed = w * h * 4;
-    if (!bgraScratch || scratchLen < needed || (w & 1) || (h & 1)) return NO;
-
-    const uint8_t request = ASTON_FRAME_REQUEST;
-    if (write(fd, &request, 1) != 1 || !readExactBytes(fd, bgraScratch, needed)) return NO;
+    size_t needed = w * h * 3u / 2u;
+    if (!nv12Scratch || scratchLen != needed || ((w | h) & 1u) ||
+        CVPixelBufferGetPlaneCount(pixels) != 2) return NO;
+    const uint8_t request = videoRange ? ASTON_FRAME_VIDEO_NV12 : ASTON_FRAME_FULL_NV12;
+    if (write(fd, &request, 1) != 1 || !readExactBytes(fd, nv12Scratch, needed)) return NO;
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
     uint32_t before = surface ? IOSurfaceGetSeed(surface) : 0;
     if (CVPixelBufferLockBaseAddress(pixels, 0)) return NO;
@@ -364,60 +360,14 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
     uint8_t *uvBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixels, 1);
     size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0);
     size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1);
-    BOOL ok = (CVPixelBufferGetPlaneCount(pixels) >= 2 &&
-               yBase != NULL && uvBase != NULL && yStride >= w && uvStride >= w);
-
+    BOOL ok = yBase && uvBase && yStride >= w && uvStride >= w;
     if (ok) {
-        const size_t srcStride = w * 4;
-        for (size_t y = 0; y < h; y += 2) {
-            const uint8_t *s0 = bgraScratch + y * srcStride;
-            const uint8_t *s1 = s0 + srcStride;
-            uint8_t *y0 = yBase + y * yStride;
-            uint8_t *y1 = y0 + yStride;
-            uint8_t *uv = uvBase + (y >> 1) * uvStride;
-
-            if (!videoRange) {
-                for (size_t x = 0; x < w; x += 2) {
-                    const size_t o0 = x * 4, o1 = o0 + 4;
-                    int b00 = s0[o0 + 0], g00 = s0[o0 + 1], r00 = s0[o0 + 2];
-                    int b01 = s0[o1 + 0], g01 = s0[o1 + 1], r01 = s0[o1 + 2];
-                    int b10 = s1[o0 + 0], g10 = s1[o0 + 1], r10 = s1[o0 + 2];
-                    int b11 = s1[o1 + 0], g11 = s1[o1 + 1], r11 = s1[o1 + 2];
-
-                    y0[x]     = clamp_u8((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8);
-                    y0[x + 1] = clamp_u8((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8);
-                    y1[x]     = clamp_u8((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8);
-                    y1[x + 1] = clamp_u8((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8);
-
-                    int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                    int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                    int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                    uv[x]     = clamp_u8(((-43 * rAvg - 85 * gAvg + 128 * bAvg + 128) >> 8) + 128);
-                    uv[x + 1] = clamp_u8(((128 * rAvg - 107 * gAvg - 21 * bAvg + 128) >> 8) + 128);
-                }
-            } else {
-                for (size_t x = 0; x < w; x += 2) {
-                    const size_t o0 = x * 4, o1 = o0 + 4;
-                    int b00 = s0[o0 + 0], g00 = s0[o0 + 1], r00 = s0[o0 + 2];
-                    int b01 = s0[o1 + 0], g01 = s0[o1 + 1], r01 = s0[o1 + 2];
-                    int b10 = s1[o0 + 0], g10 = s1[o0 + 1], r10 = s1[o0 + 2];
-                    int b11 = s1[o1 + 0], g11 = s1[o1 + 1], r11 = s1[o1 + 2];
-
-                    y0[x]     = clamp_u8(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
-                    y0[x + 1] = clamp_u8(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
-                    y1[x]     = clamp_u8(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
-                    y1[x + 1] = clamp_u8(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
-
-                    int rAvg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                    int gAvg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                    int bAvg = (b00 + b01 + b10 + b11 + 2) >> 2;
-                    uv[x]     = clamp_u8(((-38 * rAvg - 74 * gAvg + 112 * bAvg + 128) >> 8) + 128);
-                    uv[x + 1] = clamp_u8(((112 * rAvg - 94 * gAvg - 18 * bAvg + 128) >> 8) + 128);
-                }
-            }
-        }
+        const uint8_t *uv = nv12Scratch + w * h;
+        if (yStride == w) memcpy(yBase, nv12Scratch, w * h);
+        else for (size_t y = 0; y < h; ++y) memcpy(yBase + y * yStride, nv12Scratch + y * w, w);
+        if (uvStride == w) memcpy(uvBase, uv, w * (h / 2));
+        else for (size_t y = 0; y < h / 2; ++y) memcpy(uvBase + y * uvStride, uv + y * w, w);
     }
-
     if (ok) *luma = aston_luma_grid(yBase, w, h, yStride);
     if (CVPixelBufferUnlockBaseAddress(pixels, 0)) return NO;
     // The Adreno importer invalidates a cached plane on an IOSurface seed
@@ -441,7 +391,7 @@ enum { kAstonPoolSize = 12 };
     unsigned _poolHits, _poolWaits;
     unsigned _failures, _reconnects, _failureStreak, _skipTicks;
     uint32_t _lastSurfaceId;
-    NSMutableData *_bgraScratch;
+    NSMutableData *_nv12Scratch;
     _Atomic(NSUInteger) _activeIndex;
     CMTime _frameDuration;
     int _fd;
@@ -468,11 +418,9 @@ enum { kAstonPoolSize = 12 };
     _activeIndex = 0;
     _frameDuration = delivery_duration();
     _worker = dispatch_queue_create("org.unixnu.camera.frames", DISPATCH_QUEUE_SERIAL);
-    AstonCamStartReq raw;
-    if (!aston_cam_layout(mode, &raw) || mode == 0) return nil;
-
-    int32_t w = (int32_t)(raw.width / 4u);
-    int32_t h = (int32_t)(raw.height / 4u);
+    size_t width, height;
+    if (!aston_preview_size(mode, &width, &height)) return nil;
+    int32_t w = (int32_t)width, h = (int32_t)height;
     const OSType pixTypes[2] = {
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,   // '420f' (Photo preset on built-in cameras)
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,  // '420v' (Video presets on built-in cameras)
@@ -506,8 +454,8 @@ enum { kAstonPoolSize = 12 };
         if (!fmt) return nil;
         [list addObject:fmt];
     }
-    _bgraScratch = [NSMutableData dataWithLength:(NSUInteger)w * (NSUInteger)h * 4u];
-    if (!_bgraScratch) return nil;
+    _nv12Scratch = [NSMutableData dataWithLength:width * height * 3u / 2u];
+    if (!_nv12Scratch) return nil;
     _formats = [list copy];
     return self;
 }
@@ -642,7 +590,7 @@ enum { kAstonPoolSize = 12 };
     CMSampleBufferRef sample = NULL;
     BOOL sent = NO;
     uint32_t luma = 0;
-    if (receiveBiPlanarNV12(_fd, (uint8_t *)_bgraScratch.mutableBytes, _bgraScratch.length,
+    if (receiveBiPlanarNV12(_fd, (uint8_t *)_nv12Scratch.mutableBytes, _nv12Scratch.length,
                             pixels, videoRange, &luma, &_seedRepairs)) {
         if (_frames && luma != _lastLuma) ++_changes;
         _lastLuma = luma;

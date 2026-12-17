@@ -6,7 +6,10 @@
 
 #define ASTON_PROVIDER_STATUS @"/private/var/run/aston-cmio.json"
 #define ASTON_DISCOVERY_STATUS @"/private/var/run/aston-av.json"
-#define ASTON_FRAME_REQUEST 0x46
+// Distinct from the old BGRA request. A mismatched peer closes the
+// connection instead of parsing the wrong number of bytes.
+#define ASTON_FRAME_FULL_NV12  0x4e
+#define ASTON_FRAME_VIDEO_NV12 0x56
 
 static inline struct sockaddr_un aston_pipe_addr(void) {
     struct sockaddr_un addr = {

@@ -22,7 +22,7 @@
 
 #include "SideloadCore.h"
 #include "AstonCameraAbi.h"
-#include "AstonCameraColor.h"
+#include "AstonCameraPreview.h"
 #include "AstonCameraPipe.h"
 #include "AstonCameraRecovery.h"
 
@@ -911,7 +911,7 @@ static const uint8_t *sl_srgb_lut(void) {
 }
 
 static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride,
-                               unsigned mode, uint32_t bayerOrder, BOOL bgra) {
+                               unsigned mode, uint32_t bayerOrder) {
     if (!raw || w < 8 || h < 8 || (w & 3u) || stride < (w * 5u) / 4u) return nil;
     // Fast 4x4 Bayer quad binning for >= 1920px, or 2x2 binning for smaller frames (TPG)
     uint32_t step = (w >= 1920u) ? 4u : 2u;
@@ -983,13 +983,12 @@ static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint3
         if (r > 1023) r = 1023;
         if (g > 1023) g = 1023;
         if (b > 1023) b = 1023;
-        rgba[i * 4u + (bgra ? 2 : 0)] = lut[r];
+        rgba[i * 4u] = lut[r];
         rgba[i * 4u + 1] = lut[g];
-        rgba[i * 4u + (bgra ? 0 : 2)] = lut[b];
+        rgba[i * 4u + 2] = lut[b];
         rgba[i * 4u + 3] = 255u;
     }
     free(rgbTmp);
-    if (bgra) return [NSData dataWithBytesNoCopy:rgba length:rgbaLen freeWhenDone:YES];
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(rgba, outW, outH, 8, (size_t)outW * 4u, cs,
@@ -1019,6 +1018,9 @@ static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint3
 static BOOL gNativeOwner;
 static unsigned gNativeRestarts;
 static int32_t gNativeGrabError;
+static AstonPreviewGains gPreviewGains;
+static unsigned gPreviewFrames, gFrontLines;
+static int32_t gFrontWriteError;
 
 static NSDictionary *sl_cam_start_locked(uint32_t camMode, BOOL resumingNativeStream) {
     if (gNativeOwner != resumingNativeStream || gCamMapAddr[0]) return @{@"ok": @NO, @"step": @"busy"};
@@ -1084,6 +1086,10 @@ static NSDictionary *sl_cam_start_locked(uint32_t camMode, BOOL resumingNativeSt
         }
     }
     gCamModeActive = camMode;
+    gPreviewGains = (AstonPreviewGains){0};
+    gPreviewFrames = 0;
+    gFrontLines = camMode == ASTON_CAM_MODE_S5K3P9 ? AstonFrontInitial : 0;
+    gFrontWriteError = 0;
     return @{@"ok": @YES, @"mode": modeStr, @"status": sl_cam_status_dict(&st)};
 }
 
@@ -1102,7 +1108,36 @@ static NSDictionary *sl_cam_stop_locked(void) {
     return @{@"ok": @YES, @"status": sl_cam_status_dict(&st)};
 }
 
-static NSData *sl_cam_frame_locked(uint32_t bayerOrder, BOOL bgra, AstonCamFrameInfo *fi, int32_t *errRc) {
+// Called on gOpQueue with the same physical stream held for the whole
+// conversion. No pointer to a mapped buffer escapes dispatch_apply.
+static void sl_cam_preview_locked(const uint8_t *raw, const AstonCamStartReq *req, BOOL videoRange,
+                                  uint8_t *dst, uint32_t sensorID) {
+    AstonPreviewLUT lut;
+    unsigned green = aston_preview_lut(raw, req, sl_srgb_lut(), &gPreviewGains, &lut);
+    const AstonPreviewLUT *tables = &lut;
+    unsigned pairs = req->height / 4u;
+    dispatch_apply(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        aston_preview_rows(raw, req, tables, videoRange, dst, (unsigned)i * pairs / 4u,
+                           ((unsigned)i + 1u) * pairs / 4u);
+    });
+    // The digest-pinned S5K3P9 preview table sets 0x0340 to 3008 and
+    // 0x0202 to 256. Only change coarse integration on that exact sensor.
+    // Wait for exposure to settle and stop writing after a CCI error.
+    ++gPreviewFrames;
+    if (req->mode == ASTON_CAM_MODE_S5K3P9 && sensorID == 0x3109 &&
+        (gPreviewFrames % 4u) == 2 && !gFrontWriteError) {
+        unsigned next = aston_front_lines(gFrontLines, green);
+        if (next != gFrontLines) {
+            gFrontWriteError = sl_cam_send_writes_locked(@[
+                @{@"register":@0x0202, @"value":@(next), @"value_bytes":@2, @"delay_us":@0}
+            ]);
+            if (!gFrontWriteError) gFrontLines = next;
+        }
+    }
+}
+
+static NSData *sl_cam_frame_locked(uint32_t bayerOrder, NSMutableData *preview, BOOL videoRange,
+                                   AstonCamFrameInfo *fi, int32_t *errRc) {
     const SlIoKit *ik = sl_iokit();
     if (!gCamConn || !gCamMapAddr[0] || !gCamMapAddr[1] || !ik->ready) {
         *errRc = -19;
@@ -1117,14 +1152,35 @@ static NSData *sl_cam_frame_locked(uint32_t bayerOrder, BOOL bgra, AstonCamFrame
     size_t outSz = sizeof(*fi);
     *errRc = ik->callMethod(gCamConn, ASTON_CAM_SEL_GRAB_FRAME, &timeoutArg, 1, NULL, 0, NULL, NULL, fi, &outSz);
     if (*errRc != 0) return nil;
-    uint32_t idx = fi->buf_idx & 1u;
+    if (outSz != sizeof(*fi) || fi->buf_idx > 1) {
+        *errRc = -22;
+        return nil;
+    }
+    uint32_t idx = fi->buf_idx;
     if (fi->bytes > gCamMapSize[idx]) {
         *errRc = -28;
         return nil;
     }
+    AstonCamStartReq req;
+    if (!aston_cam_layout(st.stream_mode, &req) || req.mode != gCamModeActive ||
+        st.width != req.width || st.height != req.height || st.stride != req.stride ||
+        st.frame_bytes != req.frame_bytes || fi->bytes != req.frame_bytes) {
+        *errRc = -22;
+        return nil;
+    }
+    if (preview) {
+        size_t w, h;
+        if (!gNativeOwner || !aston_preview_size(req.mode, &w, &h) || preview.length != w * h * 3u / 2u) {
+            *errRc = -22;
+            return nil;
+        }
+        sl_cam_preview_locked((const uint8_t *)(uintptr_t)gCamMapAddr[idx], &req, videoRange,
+                              preview.mutableBytes, st.native_cci_id);
+        return preview;
+    }
     if (bayerOrder == UINT32_MAX) bayerOrder = aston_camera_bayer(st.stream_mode);
     NSData *jpg = sl_render_raw10((const uint8_t *)(uintptr_t)gCamMapAddr[idx], st.width, st.height,
-                                  st.stride, st.stream_mode, bayerOrder, bgra);
+                                  st.stride, st.stream_mode, bayerOrder);
     if (!jpg) *errRc = -12;
     return jpg;
 }
@@ -1138,6 +1194,10 @@ static void sl_cam_serve_provider(int fd) {
     aston_pipe_timeout(fd);
     if (getpeereid(fd, &uid, &gid) || uid != 0 || read(fd, &mode, 1) != 1 ||
         mode == 0 || mode >= ASTON_CAM_MODE_COUNT) return;
+    size_t w, h;
+    if (!aston_preview_size(mode, &w, &h)) return;
+    NSMutableData *preview = [NSMutableData dataWithLength:w * h * 3u / 2u];
+    if (!preview) return;
     __block BOOL started = NO;
     dispatch_sync(gOpQueue, ^{
         started = [sl_cam_start_locked(mode, NO)[@"ok"] boolValue];
@@ -1151,13 +1211,14 @@ static void sl_cam_serve_provider(int fd) {
     uint8_t cmd;
     __block unsigned cooldown = 0;
     if (sl_write_all(fd, &mode, 1)) {
-        while (read(fd, &cmd, 1) == 1 && cmd == ASTON_FRAME_REQUEST) {
+        while (read(fd, &cmd, 1) == 1 && (cmd == ASTON_FRAME_FULL_NV12 || cmd == ASTON_FRAME_VIDEO_NV12)) {
+            BOOL videoRange = cmd == ASTON_FRAME_VIDEO_NV12;
             @autoreleasepool {
                 __block NSData *frame;
                 dispatch_sync(gOpQueue, ^{
                     AstonCamFrameInfo fi = {0};
                     int32_t rc = 0;
-                    frame = sl_cam_frame_locked(UINT32_MAX, YES, &fi, &rc);
+                    frame = sl_cam_frame_locked(UINT32_MAX, preview, videoRange, &fi, &rc);
                     if (frame.length) return;
                     gNativeGrabError = rc;
                     if (!gNativeOwner || gCamModeActive != mode || !aston_camera_can_retry(fd, rc, cooldown)) return;
@@ -1171,7 +1232,7 @@ static void sl_cam_serve_provider(int fd) {
                     BOOL resumed = [sl_cam_start_locked(mode, YES)[@"ok"] boolValue];
                     if (!resumed || !aston_camera_peer_waiting(fd)) return;
                     AstonCamFrameInfo fresh = {0};
-                    frame = sl_cam_frame_locked(UINT32_MAX, YES, &fresh, &rc);
+                    frame = sl_cam_frame_locked(UINT32_MAX, preview, videoRange, &fresh, &rc);
                     if (!frame.length) gNativeGrabError = rc;
                 });
                 if (!frame.length || !sl_write_all(fd, frame.bytes, frame.length)) break;
@@ -1465,6 +1526,9 @@ static void sl_handle_client(int fd) {
                 @"table_present": @(tbl),
                 @"tables": tables,
                 @"native_owner": @(gNativeOwner),
+                @"native_front_lines": @(gFrontLines),
+                @"native_exposure_rc": @(gFrontWriteError),
+                @"native_digital_q10": @(gPreviewGains.digital),
                 @"native_restarts": @(gNativeRestarts),
                 @"native_last_grab_error": @(gNativeGrabError),
                 @"provider": sl_cam_report(ASTON_PROVIDER_STATUS),
@@ -1568,7 +1632,7 @@ static void sl_handle_client(int fd) {
         __block AstonCamFrameInfo fi = {0};
         dispatch_sync(gOpQueue, ^{
             if (gNativeOwner) { errRc = -16; return; }
-            jpg = sl_cam_frame_locked(bayerOrder, NO, &fi, &errRc);
+            jpg = sl_cam_frame_locked(bayerOrder, nil, NO, &fi, &errRc);
         });
         if (!jpg) {
             sl_send_json_obj(fd, 503, "Service Unavailable", @{@"ok": @NO, @"rc": @(errRc), @"seq": @(fi.seq)});

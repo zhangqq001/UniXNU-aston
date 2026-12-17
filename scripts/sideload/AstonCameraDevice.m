@@ -591,6 +591,36 @@ static unsigned aston_install_scaling_bounds(void) {
     return installed;
 }
 
+// The 24A446 image includes VCPHEVC but this board has no Apple video
+// encoder. Register the real software factory in cameracaptured only.
+// Leave the client file-type checks intact. Keep the factory image loaded
+// for as long as VideoToolbox can request new sessions.
+static void aston_register_still_encoder(void) {
+    void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY | RTLD_LOCAL);
+    void *vcp = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
+    typedef int32_t (*RegisterEncoder)(uint32_t, CFDictionaryRef, void *);
+    RegisterEncoder install = vt ? (RegisterEncoder)dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL;
+    void *factory = vcp ? dlsym(vcp, "HEVCVideoEncoder_CreateInstance") : NULL;
+    if (!install || !factory) {
+        aston_trace(@"hooks hevc software unavailable vt=%d factory=%d", install != NULL, factory != NULL);
+        return;
+    }
+    CFStringRef const *identifier = dlsym(vt, "kVTVideoEncoderList_EncoderID");
+    CFStringRef const *name = dlsym(vt, "kVTVideoEncoderList_EncoderName");
+    CFStringRef const *hardware = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
+    if (!identifier || !*identifier || !name || !*name || !hardware || !*hardware) {
+        aston_trace(@"hooks hevc software missing encoder keys");
+        return;
+    }
+    NSDictionary *info = @{
+        (__bridge NSString *)*identifier: @"com.apple.videotoolbox.videoencoder.hevc.vcp",
+        (__bridge NSString *)*name: @"HEVC (VCPHEVC, software)",
+        (__bridge NSString *)*hardware: @NO,
+    };
+    int32_t rc = install(0x68766331u /* hvc1 */, (__bridge CFDictionaryRef)info, factory);
+    aston_trace(@"hooks hevc software registration=%d", (int)rc);
+}
+
 static void aston_install_hooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -601,6 +631,7 @@ static void aston_install_hooks(void) {
 
             aston_resolve_media_syms();
             unsigned scaling = aston_install_scaling_bounds();
+            aston_register_still_encoder();
 
             BOOL portraitOK = NO;
             BOOL sdofOK = NO;

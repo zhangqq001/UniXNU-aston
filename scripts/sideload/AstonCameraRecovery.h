@@ -26,7 +26,7 @@ static inline int aston_camera_can_retry(int fd, int32_t result, unsigned remain
     return (uint32_t)result == ASTON_CAMERA_GRAB_TIMEOUT && !remaining && aston_camera_peer_waiting(fd);
 }
 
-// The worker timer ticks at 15 Hz. After an incomplete response, skip
+// The worker timer ticks at 20 Hz. After an incomplete response, skip
 // 1, 2, 4, 8, 16, then at most 19 ticks between connection attempts.
 static inline unsigned aston_camera_retry_ticks(unsigned failures) {
     if (!failures) return 0;
