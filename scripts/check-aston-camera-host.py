@@ -23,6 +23,8 @@ code = r"""
 #include "AstonCameraSurface.h"
 #include "AstonCameraRecovery.h"
 #include "AstonCameraColor.h"
+#include "AstonCameraGuard.h"
+#include "AstonCameraFrame.h"
 #include <unistd.h>
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
@@ -159,8 +161,78 @@ static void testColor() {
     assert(p2.r == 43 && p2.g == 48 && p2.b == 23);
     assert(p3.r == 84 && p3.g == 34 && p3.b == 14);
 }
+static void testFrameHistory() {
+    uint8_t pixels[16 * 24] = {};
+    assert(aston_luma_grid(nullptr, 16, 16, 24) == 0);
+    assert(aston_luma_grid(pixels, 16, 16, 15) == 0);
+    assert(aston_luma_grid(pixels, 16, 16, SIZE_MAX) == 0);
+    const uint32_t black = aston_luma_grid(pixels, 16, 16, 24);
+    pixels[24 + 21] = 255;  // row padding
+    assert(aston_luma_grid(pixels, 16, 16, 24) == black);
+    pixels[24 + 1] = 100;
+    assert(aston_luma_grid(pixels, 16, 16, 24) != black);
+
+    AstonSurfaceHistory history{};
+    assert(!aston_surface_slot(&history, 0));
+    for (uint32_t id = 1; id <= AstonStampCapacity; ++id) {
+        auto *slot = aston_surface_slot(&history, id);
+        assert(slot && slot->surface == 0);
+        *slot = {id, id * 3};
+    }
+    assert(aston_surface_slot(&history, 2)->seed == 6);
+    auto *next = aston_surface_slot(&history, 700);
+    assert(next->surface == 1);
+    *next = {700, 5};
+    assert(aston_surface_slot(&history, 700)->seed == 5);
+    assert(aston_surface_slot(&history, 2)->seed == 6);
+}
+static void testStreamGuard() {
+    AstonStreamGuard idle{};
+    assert(aston_camera_poll(&idle, -1, -1) == AstonContinue);
+    for (int i = 0; i < 4; ++i) assert(aston_camera_poll(&idle, 0, 0) == AstonContinue);
+    AstonStreamGuard multi{};
+    assert(aston_camera_poll(&multi, 2, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 5, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 4, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&multi, 0, 1) == AstonClose);
+    AstonStreamGuard brief{};
+    assert(aston_camera_poll(&brief, 1, 1) == AstonContinue);
+    assert(aston_camera_poll(&brief, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&brief, -1, 1) == AstonContinue);
+    assert(aston_camera_poll(&brief, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&brief, 0, 1) == AstonContinue);
+    assert(aston_camera_poll(&brief, 1, 1) == AstonContinue);
+    AstonStreamGuard view{};
+    assert(aston_camera_poll(&view, 1, -1) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 1) == AstonContinue);
+    for (int i = 0; i < 3; ++i) assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonPause);
+    assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, -1) == AstonContinue);
+    assert(aston_camera_poll(&view, -1, 1) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 1) == AstonResume);
+    assert(aston_camera_poll(&view, 2, 1) == AstonContinue);
+    for (int i = 0; i < 3; ++i) assert(aston_camera_poll(&view, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&view, 1, 0) == AstonPause);
+    AstonStreamGuard prefer{};
+    assert(aston_camera_poll(&prefer, 1, 1) == AstonContinue);
+    assert(aston_camera_poll(&prefer, 1, 0) == AstonContinue);
+    assert(aston_camera_poll(&prefer, 0, 0) == AstonContinue);
+    assert(aston_camera_poll(&prefer, 0, 0) == AstonContinue);
+    assert(aston_camera_poll(&prefer, 0, 0) == AstonClose);
+}
 int main() {
     testColor();
+    testStreamGuard();
+    testFrameHistory();
     assert(aston_camera_retry_ticks(0) == 0);
     for (unsigned n = 1; n <= 5; ++n) assert(aston_camera_retry_ticks(n) == (1u << (n - 1)));
     assert(aston_camera_retry_ticks(6) == 19 && aston_camera_retry_ticks(UINT32_MAX) == 19);
@@ -291,4 +363,4 @@ with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
                     "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package", "-I", ROOT / "scripts/sideload",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 and NV12 layouts, DMA reuse, 12 buffer failures and status ABI OK")
+print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 and NV12 layouts, preview changes, stream guards, DMA reuse, 12 buffer failures and status ABI OK")

@@ -55,7 +55,7 @@ def main():
         'xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-isysroot', sdk,
         '-dynamiclib', '-install_name', '/' + str(slot.relative_to(args.os_root)),
         '-O2', '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-fvisibility=hidden',
-        '-framework', 'Foundation', '-I', root / 'package',
+        '-framework', 'Foundation', '-framework', 'IOSurface', '-I', root / 'package',
         root / 'scripts/sideload/AstonCameraDevice.m', '-o', camera,
     ], check=True)
     camera.chmod(0o755)

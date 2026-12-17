@@ -20,14 +20,13 @@ static inline int aston_camera_peer_waiting(int fd) {
     return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
-// One retry for a stalled stream. Require an entire provider reporting
-// interval of successful replies before accepting another recovery attempt.
+// One retry for a stalled stream. Require 50 successful replies before accepting another recovery attempt.
 enum { ASTON_CAMERA_RECOVERY_INTERVAL = 50 };
 static inline int aston_camera_can_retry(int fd, int32_t result, unsigned remaining) {
     return (uint32_t)result == ASTON_CAMERA_GRAB_TIMEOUT && !remaining && aston_camera_peer_waiting(fd);
 }
 
-// The worker timer ticks at 10 Hz. After an incomplete response, skip
+// The worker timer ticks at 15 Hz. After an incomplete response, skip
 // 1, 2, 4, 8, 16, then at most 19 ticks between connection attempts.
 static inline unsigned aston_camera_retry_ticks(unsigned failures) {
     if (!failures) return 0;

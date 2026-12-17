@@ -8,6 +8,8 @@
 #import <objc/runtime.h>
 #import <pthread.h>
 #import <os/log.h>
+#import <IOSurface/IOSurfaceRef.h>
+#include "AstonCameraFrame.h"
 #import <string.h>
 #import <stdarg.h>
 #import <time.h>
@@ -358,10 +360,66 @@ static int32_t aston_set_stream_property(void *rawSelf, SEL cmd,
     return rc;
 }
 
+// Only inspect the two NV12 preview boundaries. A hardware scaler on an
+// Apple board updates the IOSurface seed, while a software writer can reuse
+// the same seed. AdrenoMetal caches imported planes by that value.
+typedef struct {
+    AstonSurfaceHistory history;
+    uint32_t lastGrid;
+    unsigned sampled, changed, repeated, repaired, unavailable;
+} AstonPreviewStats;
+
+static pthread_mutex_t gPreviewLock = PTHREAD_MUTEX_INITIALIZER;
+static AstonPreviewStats gBeforeStitch, gBeforeDisplay;
+
+static void aston_preview_sample(CFTypeRef sbuf, unsigned n, BOOL display) {
+    if (!sbuf || !gCMSampleGetImageBuf || !gCVGetIOSurface) return;
+    CFTypeRef pb = gCMSampleGetImageBuf(sbuf);
+    IOSurfaceRef surface = pb ? (IOSurfaceRef)gCVGetIOSurface(pb) : NULL;
+    if (!surface || IOSurfaceGetPlaneCount(surface) != 2) return;
+    uint32_t fmt = IOSurfaceGetPixelFormat(surface);
+    if (fmt != 0x34323066u && fmt != 0x34323076u) return;
+    uint32_t sid = IOSurfaceGetID(surface);
+    if (!sid || pthread_mutex_trylock(&gPreviewLock)) return;
+    AstonPreviewStats *stats = display ? &gBeforeDisplay : &gBeforeStitch;
+    AstonSurfaceStamp *slot = aston_surface_slot(&stats->history, sid);
+    uint32_t seed = IOSurfaceGetSeed(surface);
+    BOOL same = slot->surface == sid && slot->seed == seed;
+    if (same) ++stats->repeated;
+    // No pixel bytes are altered. A write lock publishes a fresh generation
+    // only for a recycled preview surface whose producer did not advance it.
+    if (same || n <= 5 || n % 5 == 0) {
+        uint32_t flags = same ? 0 : kIOSurfaceLockReadOnly;
+        if (!IOSurfaceLock(surface, flags, NULL)) {
+            const uint8_t *base = IOSurfaceGetBaseAddressOfPlane(surface, 0);
+            if (base) {
+                uint32_t grid = aston_luma_grid(base, IOSurfaceGetWidthOfPlane(surface, 0),
+                                               IOSurfaceGetHeightOfPlane(surface, 0),
+                                               IOSurfaceGetBytesPerRowOfPlane(surface, 0));
+                if (stats->sampled && grid != stats->lastGrid) ++stats->changed;
+                stats->lastGrid = grid;
+                ++stats->sampled;
+            }
+            if (!IOSurfaceUnlock(surface, flags, NULL) && same && IOSurfaceGetSeed(surface) != seed)
+                ++stats->repaired;
+        } else ++stats->unavailable;
+    }
+    slot->surface = sid;
+    slot->seed = IOSurfaceGetSeed(surface);
+    unsigned sampled = stats->sampled, changed = stats->changed, repeated = stats->repeated;
+    unsigned repaired = stats->repaired, unavailable = stats->unavailable;
+    pthread_mutex_unlock(&gPreviewLock);
+    if (n == 1 || n == 10 || n % 30 == 0) {
+        os_log(OS_LOG_DEFAULT, "[AstonCameraDevice] boundary=%{public}u frames=%{public}u sampled=%{public}u changed=%{public}u repeated=%{public}u repaired=%{public}u unavailable=%{public}u",
+               display ? 1u : 0u, n, sampled, changed, repeated, repaired, unavailable);
+    }
+}
+
 static void aston_stitcher_render_hook(
     void *rawSelf, SEL _cmd, CFTypeRef sbuf, __unsafe_unretained id input) {
     unsigned n = __atomic_add_fetch(&gStitcherCalls, 1, __ATOMIC_RELAXED);
     uint64_t t0 = aston_mono_ms();
+    aston_preview_sample(sbuf, n, NO);
     NSString *desc = aston_should_log_frame(n) ? aston_describe_sample(sbuf) : nil;
     if (desc) aston_trace(@"stitcher.enter #%u %@", n, desc);
     gOrigStitcherRender(rawSelf, _cmd, sbuf, input);
@@ -373,6 +431,7 @@ static void aston_imagequeue_render_hook(
     void *rawSelf, SEL _cmd, CFTypeRef sbuf, __unsafe_unretained id input) {
     unsigned n = __atomic_add_fetch(&gIqCalls, 1, __ATOMIC_RELAXED);
     uint64_t t0 = aston_mono_ms();
+    aston_preview_sample(sbuf, n, YES);
     BOOL logNow = aston_should_log_frame(n);
     if (logNow) aston_trace(@"iq.enter #%u %@", n, aston_describe_sample(sbuf));
     gOrigImageQueueRender(rawSelf, _cmd, sbuf, input);

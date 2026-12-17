@@ -14,6 +14,8 @@
 #include "AstonCameraPipe.h"
 #include "AstonCameraSurface.h"
 #include "AstonCameraRecovery.h"
+#include "AstonCameraGuard.h"
+#include "AstonCameraFrame.h"
 
 // CoreMediaIO is present on the target but absent from the iPhone SDK.
 @interface NSObject (AstonCMIO)
@@ -28,6 +30,7 @@
 + (void)startServiceWithProvider:(id)provider;
 - (void)sendSampleBuffer:(CMSampleBufferRef)buffer discontinuity:(NSUInteger)flags hostTimeInNanoseconds:(uint64_t)time;
 - (NSString *)signingID;
+- (NSArray *)streamingClients;
 - (void)setManufacturer:(NSString *)name;
 - (void)setModel:(NSString *)model;
 - (void)setTransportType:(NSNumber *)transport;
@@ -51,7 +54,9 @@ static void stage(NSString *phase, unsigned mode, unsigned frames) {
 
 static void stageDetails(NSString *phase, unsigned mode, unsigned frames,
                          NSUInteger activeIndex, unsigned poolHits, unsigned poolWaits, uint32_t surfaceId,
-                         unsigned failures, unsigned reconnects) {
+                         unsigned failures, unsigned reconnects, unsigned clients,
+                         int liveClients, int visible, unsigned starts, unsigned stops,
+                         unsigned disconnects, unsigned seedRepairs, unsigned changes) {
     report(ASTON_PROVIDER_STATUS, @{
         @"phase": phase,
         @"mode": @(mode),
@@ -63,6 +68,9 @@ static void stageDetails(NSString *phase, unsigned mode, unsigned frames,
         @"surfaceId": @(surfaceId),
         @"failures": @(failures),
         @"reconnects": @(reconnects),
+        @"clients": @(clients), @"streamingClients": @(liveClients), @"visible": @(visible),
+        @"starts": @(starts), @"stops": @(stops), @"disconnects": @(disconnects),
+        @"seedRepairs": @(seedRepairs), @"changes": @(changes),
     });
 }
 
@@ -248,11 +256,36 @@ static void property(NSObject *target, const char *name, id value) {
 
 static CMTime min_duration(void) { return CMTimeMake(1, 30); }
 static CMTime max_duration(void) { return CMTimeMake(1, 1); }
-static CMTime delivery_duration(void) { return CMTimeMake(1, 10); }
+enum { kDeliveryFPS = 15 };
+static CMTime delivery_duration(void) { return CMTimeMake(1, kDeliveryFPS); }
 
 static inline uint8_t clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
+
+// The camera daemon can keep a CMIO subscription open after the stock
+// viewfinder closes. Observe only whether that app is visible and retain
+// no application identifiers. Never infer background from a failed lookup.
+static int stockCameraVisible(void) {
+    typedef CFStringRef (*CopyFrontApp)(void);
+    static CopyFrontApp copyFront;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *lib = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                           RTLD_LAZY | RTLD_LOCAL);
+        if (lib) copyFront = (CopyFrontApp)dlsym(lib, "SBSCopyFrontmostApplicationDisplayIdentifier");
+    });
+    if (!copyFront) return -1;
+    CFStringRef front = copyFront();
+    if (!front) return -1;
+    int visible = CFEqual(front, CFSTR("com.apple.camera")) ? 1 : 0;
+    CFRelease(front);
+    return visible;
+}
+
+@protocol AstonClientObserver
+- (void)clientDidDisconnect;
+@end
 
 @interface CameraSource : NSObject
 @property(nonatomic, strong) NSMutableArray *sources;
@@ -264,7 +297,14 @@ static inline uint8_t clamp_u8(int v) {
     stage(@"connected", 0, 0);
     return YES;
 }
-- (void)disconnectClient:(id)client { (void)client; }
+- (void)disconnectClient:(id)client {
+    (void)client;
+    // A provider disconnect is not a stop for every stream.
+    for (id source in _sources) {
+        if ([source conformsToProtocol:@protocol(AstonClientObserver)])
+            [(id<AstonClientObserver>)source clientDidDisconnect];
+    }
+}
 - (NSSet *)availableProperties { return keys(@[@"ProviderManufacturer"]); }
 - (id)providerPropertiesForProperties:(NSSet *)props error:(NSError **)error {
     (void)props; (void)error;
@@ -308,7 +348,7 @@ static BOOL readExactBytes(int fd, uint8_t *dst, size_t total) {
 }
 
 static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
-                                CVPixelBufferRef pixels, BOOL videoRange) {
+                                CVPixelBufferRef pixels, BOOL videoRange, uint32_t *luma, unsigned *repairs) {
     size_t w = CVPixelBufferGetWidth(pixels);
     size_t h = CVPixelBufferGetHeight(pixels);
     size_t needed = w * h * 4;
@@ -316,6 +356,8 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
 
     const uint8_t request = ASTON_FRAME_REQUEST;
     if (write(fd, &request, 1) != 1 || !readExactBytes(fd, bgraScratch, needed)) return NO;
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
+    uint32_t before = surface ? IOSurfaceGetSeed(surface) : 0;
     if (CVPixelBufferLockBaseAddress(pixels, 0)) return NO;
 
     uint8_t *yBase = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pixels, 0);
@@ -376,13 +418,20 @@ static BOOL receiveBiPlanarNV12(int fd, uint8_t *bgraScratch, size_t scratchLen,
         }
     }
 
-    CVPixelBufferUnlockBaseAddress(pixels, 0);
+    if (ok) *luma = aston_luma_grid(yBase, w, h, yStride);
+    if (CVPixelBufferUnlockBaseAddress(pixels, 0)) return NO;
+    // The Adreno importer invalidates a cached plane on an IOSurface seed
+    // change. Publish a completed CPU write if the CV wrapper did not.
+    if (ok && surface && IOSurfaceGetSeed(surface) == before &&
+        IOSurfaceLock(surface, 0, NULL) == 0) {
+        if (!IOSurfaceUnlock(surface, 0, NULL) && IOSurfaceGetSeed(surface) != before) ++*repairs;
+    }
     return ok;
 }
 
 enum { kAstonPoolSize = 12 };
 
-@interface StreamSource : NSObject {
+@interface StreamSource : NSObject <AstonClientObserver> {
     CMVideoFormatDescriptionRef _desc[2];
     CMVideoFormatDescriptionRef _bufDesc[2];
     // Retaining a CVPixelBuffer also pins its surface in use. Keep only
@@ -397,6 +446,12 @@ enum { kAstonPoolSize = 12 };
     CMTime _frameDuration;
     int _fd;
     unsigned _mode, _frames, _clients;
+    unsigned _starts, _stops, _disconnects, _generation, _pollTicks;
+    unsigned _seedRepairs, _changes;
+    uint32_t _lastLuma;
+    BOOL _polling;
+    int _liveClients, _visible;
+    AstonStreamGuard _guard;
     dispatch_queue_t _worker;
     dispatch_source_t _timer;
 }
@@ -411,7 +466,7 @@ enum { kAstonPoolSize = 12 };
     _mode = mode;
     _fd = -1;
     _activeIndex = 0;
-    _frameDuration = min_duration();
+    _frameDuration = delivery_duration();
     _worker = dispatch_queue_create("org.unixnu.camera.frames", DISPATCH_QUEUE_SERIAL);
     AstonCamStartReq raw;
     if (!aston_cam_layout(mode, &raw) || mode == 0) return nil;
@@ -556,7 +611,8 @@ enum { kAstonPoolSize = 12 };
 }
 - (void)reportPhase:(NSString *)phase index:(NSUInteger)idx {
     stageDetails(phase, _mode, _frames, idx, _poolHits, _poolWaits, _lastSurfaceId,
-                 _failures, _reconnects);
+                 _failures, _reconnects, _clients, _liveClients, _visible, _starts,
+                 _stops, _disconnects, _seedRepairs, _changes);
 }
 - (BOOL)deliver {
     NSUInteger idx = _activeIndex;
@@ -585,8 +641,11 @@ enum { kAstonPoolSize = 12 };
     if (surf) _lastSurfaceId = IOSurfaceGetID(surf);
     CMSampleBufferRef sample = NULL;
     BOOL sent = NO;
+    uint32_t luma = 0;
     if (receiveBiPlanarNV12(_fd, (uint8_t *)_bgraScratch.mutableBytes, _bgraScratch.length,
-                            pixels, videoRange)) {
+                            pixels, videoRange, &luma, &_seedRepairs)) {
+        if (_frames && luma != _lastLuma) ++_changes;
+        _lastLuma = luma;
         if (!_bufDesc[idx]) {
             CMVideoFormatDescriptionRef created = NULL;
             if (!CMVideoFormatDescriptionCreateForImageBuffer(NULL, pixels, &created) && created) {
@@ -604,7 +663,7 @@ enum { kAstonPoolSize = 12 };
             ++_frames;
             BOOL recovered = _failureStreak != 0;
             _failureStreak = 0;
-            if (_frames == 1 || _frames % 50 == 0 || recovered) {
+            if (_frames == 1 || _frames % 30 == 0 || recovered) {
                 [self reportPhase:@"streaming" index:idx];
             }
         } else {
@@ -632,8 +691,60 @@ enum { kAstonPoolSize = 12 };
     _fd = fd;
     return YES;
 }
+- (void)closeOnWorker {
+    ++_generation;
+    if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
+    if (_fd >= 0) { close(_fd); _fd = -1; }
+    [self releasePools];
+    _clients = 0;
+    _polling = NO;
+}
+- (void)pollClientsOnWorker {
+    if (_polling || !_clients || ![_stream respondsToSelector:@selector(streamingClients)]) return;
+    _polling = YES;
+    unsigned generation = _generation;
+    // CMIO can synchronously call start/stop. Never wait for its client
+    // queue or SpringBoard from the serial frame worker.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSArray *clients = self->_stream.streamingClients;
+            int live = [clients isKindOfClass:[NSArray class]] ? (int)clients.count : -1;
+            int visible = live > 0 ? stockCameraVisible() : -1;
+            dispatch_async(self->_worker, ^{
+                if (generation != self->_generation || !self->_clients) return;
+                self->_polling = NO;
+                self->_liveClients = live;
+                self->_visible = visible;
+                int action = aston_camera_poll(&self->_guard, live, visible);
+                if (action == AstonClose) {
+                    [self closeOnWorker];
+                    [self reportPhase:@"disconnected" index:self->_activeIndex];
+                } else if (action == AstonPause) {
+                    if (self->_fd >= 0) { close(self->_fd); self->_fd = -1; }
+                    [self reportPhase:@"background" index:self->_activeIndex];
+                } else if (action == AstonResume) {
+                    self->_skipTicks = 0;
+                    [self reportPhase:@"resuming" index:self->_activeIndex];
+                }
+            });
+        }
+    });
+}
+- (void)clientDidDisconnect {
+    dispatch_async(_worker, ^{
+        ++self->_disconnects;
+        if (self->_clients) self->_pollTicks = 0;
+    });
+}
 - (void)tickOnWorker {
     if (!_clients) return;
+    if (!_pollTicks) {
+        [self pollClientsOnWorker];
+        _pollTicks = kDeliveryFPS / 2;
+    } else {
+        --_pollTicks;
+    }
+    if (_guard.paused) return;
     if (_skipTicks) { --_skipTicks; return; }
     if (_fd < 0) {
         if ([self openOnWorker]) ++_reconnects;
@@ -646,15 +757,10 @@ enum { kAstonPoolSize = 12 };
     ++_failures;
     _skipTicks = aston_camera_retry_ticks(++_failureStreak);
 }
-- (void)closeOnWorker {
-    if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
-    if (_fd >= 0) { close(_fd); _fd = -1; }
-    [self releasePools];
-    _clients = 0;
-}
 - (BOOL)startStreamAndReturnError:(NSError **)error {
     __block BOOL ok = NO;
     dispatch_sync(_worker, ^{
+        ++self->_starts;
         if (self->_clients) { self->_clients++; ok = YES; return; }
         if (![self openOnWorker]) {
             stage(@"start-failed", self->_mode, 0);
@@ -662,9 +768,13 @@ enum { kAstonPoolSize = 12 };
         }
         self->_frames = 0;
         self->_clients = 1;
+        ++self->_generation;
+        self->_guard = (AstonStreamGuard){0};
+        self->_liveClients = self->_visible = -1;
+        self->_pollTicks = self->_seedRepairs = self->_changes = self->_lastLuma = 0;
         self->_failures = self->_reconnects = self->_skipTicks = self->_failureStreak = 0;
         self->_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self->_worker);
-        dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC/10, NSEC_PER_MSEC);
+        dispatch_source_set_timer(self->_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC/kDeliveryFPS, NSEC_PER_MSEC);
         dispatch_source_set_event_handler(self->_timer, ^{
             @autoreleasepool {
                 [self tickOnWorker];
@@ -679,9 +789,10 @@ enum { kAstonPoolSize = 12 };
 - (BOOL)stopStreamAndReturnError:(NSError **)error {
     (void)error;
     dispatch_sync(_worker, ^{
+        ++self->_stops;
         if (self->_clients && --self->_clients == 0) {
             [self closeOnWorker];
-            stage(@"stopped", self->_mode, self->_frames);
+            [self reportPhase:@"stopped" index:self->_activeIndex];
         }
     });
     return YES;
