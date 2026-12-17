@@ -22,6 +22,7 @@ code = r"""
 #include "AstonCameraAbi.h"
 #include "AstonCameraSurface.h"
 #include "AstonCameraRecovery.h"
+#include "AstonCameraColor.h"
 #include <unistd.h>
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
 static void IODelay(unsigned) {}
@@ -139,7 +140,30 @@ void testBuffers() {
     assert(b.ensureBuffers(384000) == 0 && b.ensureBuffers(kPreviewBytes) == 0);
     assert(Mem::calls == calls);
 }
+static void testColor() {
+    assert(aston_camera_bayer(1) == 3 && aston_camera_bayer(2) == 2 && aston_camera_bayer(3) == 0);
+    assert(aston_camera_pixel_index(0, 1, 5) == 1 && aston_camera_pixel_index(1, 1, 5) == 1);
+    assert(aston_camera_pixel_index(3, 2, 8) == 2);
+    assert(aston_camera_pixel_index(2, 0, 5) == 4 && aston_camera_pixel_index(2, 1, 5) == 3);
+    assert(aston_camera_linear(0) == 0 && aston_camera_linear(63) == 0 && aston_camera_linear(64) == 0);
+    assert(aston_camera_linear(65) == 1 && aston_camera_linear(1023) == 959);
+    const uint8_t row[] = {0x40, 0x55, 0xAA, 0xFF, 0xE4, 0x01, 0x80, 0x00, 0xFF, 0x1B};
+    const uint16_t px[] = {256, 341, 682, 1023, 7, 514, 1, 1020};
+    for (uint32_t x = 0; x < 8; ++x) assert(aston_raw10_pixel(row, x) == px[x]);
+    auto p0 = aston_camera_rgb(0, 11, 21, 41, 81);
+    auto p1 = aston_camera_rgb(1, 12, 22, 42, 82);
+    auto p2 = aston_camera_rgb(2, 13, 23, 43, 83);
+    auto p3 = aston_camera_rgb(3, 14, 24, 44, 84);
+    assert(p0.r == 11 && p0.g == 31 && p0.b == 81);
+    assert(p1.r == 22 && p1.g == 47 && p1.b == 42);
+    assert(p2.r == 43 && p2.g == 48 && p2.b == 23);
+    assert(p3.r == 84 && p3.g == 34 && p3.b == 14);
+}
 int main() {
+    testColor();
+    assert(aston_camera_retry_ticks(0) == 0);
+    for (unsigned n = 1; n <= 5; ++n) assert(aston_camera_retry_ticks(n) == (1u << (n - 1)));
+    assert(aston_camera_retry_ticks(6) == 19 && aston_camera_retry_ticks(UINT32_MAX) == 19);
     int ends[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
     const int32_t expired = static_cast<int32_t>(ASTON_CAMERA_GRAB_TIMEOUT);

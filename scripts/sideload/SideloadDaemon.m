@@ -22,6 +22,7 @@
 
 #include "SideloadCore.h"
 #include "AstonCameraAbi.h"
+#include "AstonCameraColor.h"
 #include "AstonCameraPipe.h"
 #include "AstonCameraRecovery.h"
 
@@ -909,15 +910,9 @@ static const uint8_t *sl_srgb_lut(void) {
     return lut;
 }
 
-static inline uint16_t sl_raw10_px(const uint8_t *row, uint32_t x) {
-    uint32_t grp = (x >> 2) * 5u;
-    uint32_t sub = x & 3u;
-    uint8_t lsb = (uint8_t)((row[grp + 4u] >> (sub * 2u)) & 0x3u);
-    return (uint16_t)(((uint16_t)row[grp + sub] << 2) | lsb);
-}
-
-static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride, uint32_t bayerOrder, BOOL bgra) {
-    if (!raw || w < 8 || h < 8 || stride < (w * 5u) / 4u) return nil;
+static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint32_t stride,
+                               unsigned mode, uint32_t bayerOrder, BOOL bgra) {
+    if (!raw || w < 8 || h < 8 || (w & 3u) || stride < (w * 5u) / 4u) return nil;
     // Fast 4x4 Bayer quad binning for >= 1920px, or 2x2 binning for smaller frames (TPG)
     uint32_t step = (w >= 1920u) ? 4u : 2u;
     uint32_t outW = w / step;
@@ -942,21 +937,22 @@ static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint3
                 const uint8_t *r0 = raw + (size_t)(y0 + dy) * stride;
                 const uint8_t *r1 = raw + (size_t)(y0 + dy + 1u) * stride;
                 for (uint32_t dx = 0; dx < step; dx += 2u) {
-                    c00 += sl_raw10_px(r0, x0 + dx);
-                    c01 += sl_raw10_px(r0, x0 + dx + 1u);
-                    c10 += sl_raw10_px(r1, x0 + dx);
-                    c11 += sl_raw10_px(r1, x0 + dx + 1u);
+                    c00 += aston_raw10_pixel(r0, x0 + dx);
+                    c01 += aston_raw10_pixel(r0, x0 + dx + 1u);
+                    c10 += aston_raw10_pixel(r1, x0 + dx);
+                    c11 += aston_raw10_pixel(r1, x0 + dx + 1u);
                 }
             }
             c00 /= cells; c01 /= cells; c10 /= cells; c11 /= cells;
-            uint32_t r = 0, g = 0, b = 0;
-            switch (bayerOrder & 3u) {
-            case 0: r = c00; g = (c01 + c10) >> 1; b = c11; break;  // RGGB
-            case 1: g = (c00 + c11) >> 1; r = c01; b = c10; break;  // GRBG
-            case 2: g = (c00 + c11) >> 1; b = c01; r = c10; break;  // GBRG
-            default: b = c00; g = (c01 + c10) >> 1; r = c11; break; // BGGR
-            }
-            size_t pi = ((size_t)oy * outW + ox) * 3u;
+            AstonCameraRGB color = aston_camera_rgb(bayerOrder, c00, c01, c10, c11);
+            // Remove the sensor pedestal before computing white balance. The
+            // test pattern already spans the full 10-bit range.
+            BOOL sensor = mode != ASTON_CAM_MODE_TPG;
+            unsigned r = sensor ? aston_camera_linear(color.r) : color.r;
+            unsigned g = sensor ? aston_camera_linear(color.g) : color.g;
+            unsigned b = sensor ? aston_camera_linear(color.b) : color.b;
+            size_t pi = aston_camera_pixel_index(mode, (size_t)oy * outW + ox,
+                                                 (size_t)outW * outH) * 3u;
             rgbTmp[pi + 0] = (uint16_t)r;
             rgbTmp[pi + 1] = (uint16_t)g;
             rgbTmp[pi + 2] = (uint16_t)b;
@@ -975,11 +971,14 @@ static NSData *sl_render_raw10(const uint8_t *raw, uint32_t w, uint32_t h, uint3
         if (gainB > 2.5) gainB = 2.5;
     }
 
+    double scale = mode == ASTON_CAM_MODE_TPG ? 1.0 : 1023.0 / (1023 - 64);
+    gainR *= scale;
+    gainB *= scale;
     const uint8_t *lut = sl_srgb_lut();
     size_t count = (size_t)outW * (size_t)outH;
     for (size_t i = 0; i < count; ++i) {
         int r = (int)((double)rgbTmp[i * 3u + 0] * gainR);
-        int g = (int)rgbTmp[i * 3u + 1];
+        int g = (int)(rgbTmp[i * 3u + 1] * scale);
         int b = (int)((double)rgbTmp[i * 3u + 2] * gainB);
         if (r > 1023) r = 1023;
         if (g > 1023) g = 1023;
@@ -1123,7 +1122,9 @@ static NSData *sl_cam_frame_locked(uint32_t bayerOrder, BOOL bgra, AstonCamFrame
         *errRc = -28;
         return nil;
     }
-    NSData *jpg = sl_render_raw10((const uint8_t *)(uintptr_t)gCamMapAddr[idx], st.width, st.height, st.stride, bayerOrder, bgra);
+    if (bayerOrder == UINT32_MAX) bayerOrder = aston_camera_bayer(st.stream_mode);
+    NSData *jpg = sl_render_raw10((const uint8_t *)(uintptr_t)gCamMapAddr[idx], st.width, st.height,
+                                  st.stride, st.stream_mode, bayerOrder, bgra);
     if (!jpg) *errRc = -12;
     return jpg;
 }
@@ -1156,7 +1157,7 @@ static void sl_cam_serve_provider(int fd) {
                 dispatch_sync(gOpQueue, ^{
                     AstonCamFrameInfo fi = {0};
                     int32_t rc = 0;
-                    frame = sl_cam_frame_locked(0, YES, &fi, &rc);
+                    frame = sl_cam_frame_locked(UINT32_MAX, YES, &fi, &rc);
                     if (frame.length) return;
                     gNativeGrabError = rc;
                     if (!gNativeOwner || gCamModeActive != mode || !aston_camera_can_retry(fd, rc, cooldown)) return;
@@ -1170,7 +1171,7 @@ static void sl_cam_serve_provider(int fd) {
                     BOOL resumed = [sl_cam_start_locked(mode, YES)[@"ok"] boolValue];
                     if (!resumed || !aston_camera_peer_waiting(fd)) return;
                     AstonCamFrameInfo fresh = {0};
-                    frame = sl_cam_frame_locked(0, YES, &fresh, &rc);
+                    frame = sl_cam_frame_locked(UINT32_MAX, YES, &fresh, &rc);
                     if (!frame.length) gNativeGrabError = rc;
                 });
                 if (!frame.length || !sl_write_all(fd, frame.bytes, frame.length)) break;
@@ -1559,9 +1560,9 @@ static void sl_handle_client(int fd) {
     }
 
     if (strcmp(hdr.method, "GET") == 0 && strcmp(hdr.path, "/api/camera/frame.jpg") == 0) {
-        char bayerBuf[16] = "0";
+        char bayerBuf[16] = "";
         (void)sideload_extract_query_param(hdr.query, "bayer", bayerBuf, sizeof(bayerBuf));
-        uint32_t bayerOrder = (uint32_t)strtoul(bayerBuf, NULL, 10);
+        uint32_t bayerOrder = bayerBuf[0] ? (uint32_t)strtoul(bayerBuf, NULL, 10) : UINT32_MAX;
         __block NSData *jpg = nil;
         __block int32_t errRc = -1;
         __block AstonCamFrameInfo fi = {0};

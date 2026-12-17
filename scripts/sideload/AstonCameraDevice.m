@@ -7,6 +7,8 @@
 #import <fcntl.h>
 #import <objc/runtime.h>
 #import <pthread.h>
+#import <os/log.h>
+#import <string.h>
 #import <stdarg.h>
 #import <time.h>
 #import <unistd.h>
@@ -124,7 +126,14 @@ static void aston_trace(NSString *fmt, ...) {
     va_start(ap, fmt);
     NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    NSLog(@"[AstonCameraDevice] %@", msg);
+    // Only publish the sample layout, hook state and render timings. Keep
+    // arbitrary output keys and buffer registration tokens in the local trace.
+    if ([fmt hasPrefix:@"iq."] || [fmt hasPrefix:@"stitcher."] ||
+        [fmt hasPrefix:@"graph.stop."] || [fmt hasPrefix:@"hooks "]) {
+        os_log(OS_LOG_DEFAULT, "[AstonCameraDevice] %{public}s", msg.UTF8String);
+    } else {
+        NSLog(@"[AstonCameraDevice] %@", msg);
+    }
 
     pthread_mutex_lock(&gTraceLock);
     if (!gTracePath) {
@@ -480,6 +489,49 @@ static void *aston_backing_init_hook(
         formats, missingFormatNames, syncIDs, unsyncIDs);
 }
 
+// On 24A446 the missing Apple scaler leaves the FigM2M limits at zero.
+// BWPixelTransferNode.m:1788 then rejects each frame before VideoToolbox
+// can do the transfer. Use the software bounds verified on SM8550 fuxi.
+// Install only on the expected class getters in this capture plug-in.
+typedef struct { double width, height; } AstonScale;
+
+static AstonScale aston_upscale(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    return (AstonScale){16.0, 16.0};
+}
+static AstonScale aston_downscale(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    return (AstonScale){0.0625, 0.0625};
+}
+static uint32_t aston_min_dimension(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    return 16;
+}
+
+static unsigned aston_install_scaling_bounds(void) {
+    Class cls = NSClassFromString(@"FigM2MController");
+    if (!cls) return 0;
+    const char *names[] = {"maxUpscale", "maxDownscale", "minSourceWidth", "minSourceHeight",
+                           "minDestinationWidth", "minDestinationHeight"};
+    unsigned installed = 0;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        Method m = class_getClassMethod(cls, sel_registerName(names[i]));
+        if (!m || method_getNumberOfArguments(m) != 2) continue;
+        char ret[96] = {0};
+        method_getReturnType(m, ret, sizeof(ret) - 1);
+        if (i < 2) {
+            // arm64 returns a two-double size in FP registers.
+            if (ret[0] != '{' || !strstr(ret, "=dd}")) continue;
+            method_setImplementation(m, i == 0 ? (IMP)aston_upscale : (IMP)aston_downscale);
+        } else {
+            if (!ret[0] || !strchr("iIqQlL", ret[0])) continue;
+            method_setImplementation(m, (IMP)aston_min_dimension);
+        }
+        installed |= 1u << i;
+    }
+    return installed;
+}
+
 static void aston_install_hooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -489,6 +541,7 @@ static void aston_install_hooks(void) {
             }
 
             aston_resolve_media_syms();
+            unsigned scaling = aston_install_scaling_bounds();
 
             BOOL portraitOK = NO;
             BOOL sdofOK = NO;
@@ -606,8 +659,8 @@ static void aston_install_hooks(void) {
                 }
             }
 
-            aston_trace(@"hooks portrait=%d sdof=%d devInit=%d copyStreams=%d backingInit=%d stitch=%d iq=%d bufId=%d stop=%d",
-                        portraitOK ? 1 : 0, sdofOK ? 1 : 0, devInitOK ? 1 : 0,
+            aston_trace(@"hooks scale=0x%x portrait=%d sdof=%d devInit=%d copyStreams=%d backingInit=%d stitch=%d iq=%d bufId=%d stop=%d",
+                        scaling, portraitOK ? 1 : 0, sdofOK ? 1 : 0, devInitOK ? 1 : 0,
                         copyStreamsOK ? 1 : 0, backingInitOK ? 1 : 0,
                         stitcherOK ? 1 : 0, iqRenderOK ? 1 : 0, bufIdOK ? 1 : 0, graphStopOK ? 1 : 0);
         }
