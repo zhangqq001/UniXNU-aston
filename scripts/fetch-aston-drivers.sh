@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Clones the driver checkouts of drivers/submodules.lock at their pinned commits (Linux build host only).
-# usage: scripts/fetch-aston-drivers.sh [device-repository]
+# Clones the driver checkouts of drivers/submodules.lock at their pinned commits.
+# usage: scripts/fetch-aston-drivers.sh [device-repository] [--drivers-only]
 set -euo pipefail
 DEV=$(cd "${1:-$(dirname "$0")/..}" && pwd)
 grep -v '^\s*#' "$DEV/drivers/submodules.lock" | while read -r path url commit; do
@@ -32,4 +32,6 @@ apply_driver_patch "$DEV/drivers/QcomDwc3" "$DEV/patches/drivers/QcomDwc3-aston-
 apply_driver_patch "$DEV/drivers/ShengHidInput" "$DEV/patches/drivers/ShengHidInput-touch-split.patch"
 apply_driver_patch "$DEV/drivers/ShengHidInput" "$DEV/patches/drivers/ShengHidInput-contact-changes.patch"
 # Ath12kWifi's own source fetch needs pattern-mode sparse checkouts (scripts/prefetch-ath12k-sources.py).
-python3 "$DEV/scripts/prefetch-ath12k-sources.py" "$DEV/drivers/Ath12kWifi"
+if [ "${2:-}" != --drivers-only ]; then
+  python3 "$DEV/scripts/prefetch-ath12k-sources.py" "$DEV/drivers/Ath12kWifi"
+fi

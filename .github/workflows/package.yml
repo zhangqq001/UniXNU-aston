@@ -187,7 +187,7 @@ jobs:
           GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/.insteadOf
           GIT_CONFIG_VALUE_0: https://github.com/
-        run: bash UniXNU-aston/scripts/fetch-aston-drivers.sh UniXNU-aston
+        run: bash UniXNU-aston/scripts/fetch-aston-drivers.sh UniXNU-aston --drivers-only
       - name: git sparse mode
         # Ath12kWifi's tools/fetch-sources.py clones with --sparse and adds root-anchored patterns ("/drivers/..."); the runner's
         # git starts sparse checkouts in cone mode, which rejects them. Pattern mode takes them as written.
@@ -272,7 +272,17 @@ jobs:
           PY
       - name: host checks
         run: |
+          # Build and run host sanitizers with the selected Xcode runtime.
+          # Keep Homebrew LLVM on PATH for the board's object file utilities.
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            export PATH="$(dirname "$(xcrun --sdk macosx --find clang)"):$PATH"
+            clang --version
+            printf 'int main(void) { return 0; }\n' |
+              clang -x c - -fsanitize=address,undefined -o "$RUNNER_TEMP/sanitizer-test"
+            "$RUNNER_TEMP/sanitizer-test"
+          fi
           for check in wifi-teardown wifi-association wifi-health wifi-rx wifi-control; do
+            echo "Checking $check"
             python3 "UniXNU-aston/scripts/check-$check.py"
           done
           python3 UniXNU-aston/scripts/check-aston-gpu-host.py "$GITHUB_WORKSPACE/UniXNU/drivers/GopFramebuffer"
@@ -284,6 +294,12 @@ jobs:
           python3 UniXNU-aston/scripts/check-aston-backlight-pm-host.py
           python3 UniXNU-aston/scripts/check-aston-sideload-host.py
           PYTHONPATH=UniXNU/scripts python3 UniXNU/scripts/test-runtime-inputs.py
+      - name: verified Wi-Fi sources
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: url.https://x-access-token:${{ github.token }}@github.com/.insteadOf
+          GIT_CONFIG_VALUE_0: https://github.com/
+        run: python3 UniXNU-aston/scripts/prefetch-ath12k-sources.py UniXNU-aston/drivers/Ath12kWifi
       - name: GPU userspace cache
         id: gpu-cache
         uses: actions/cache/restore@v4
