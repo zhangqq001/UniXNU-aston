@@ -39,6 +39,7 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
+#include "AstonWifiHealth.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -161,6 +162,7 @@ unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+AstonWifiHealth gHealth{};
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
@@ -183,7 +185,8 @@ void post_event(uint32_t code, const void *payload, size_t length) {
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
-  gLinkUpMs = up ? continuous_ms() : 0;
+  gHealth.link(up);
+  __atomic_store_n(&gLinkUpMs, up ? continuous_ms() : 0, __ATOMIC_RELEASE);
 #if SHENG_WIFI_ETHERNET
   sheng_ethernet_wifi_link(up);   // the family posts the link events and sets the interface's flags
 #else
@@ -226,15 +229,18 @@ void disconnect_user() {
   post_link_down(false, 0);
   if (pending) post_association_result();
 }
-int drain_disconnect() {
-  disconnect_user(); sheng_wifi_wake();
+int wait_disconnect() {
+  sheng_wifi_wake();
   // Ioctls run on the requesting process, independently of the station worker.
   // Do not replace its one-slot DISCONNECT request with CONNECT before teardown.
-  for (unsigned waited = 0; waited < 2000; waited += 10) {
+  for (unsigned waited = 0;; waited += 10) {
+    if (!gPower) return ENETDOWN;
     nw_wifi_status current; nw_wifi_status_get(&current);
-    if (current.state < NW_STA_AUTH) return 0;
+    if (current.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) return 0;
+    if (waited == 2000) break;
     IOSleep(10);
   }
+  gHealth.note(AstonWifiHealth::Timeout);
   log(4, "wifi-net: disconnect did not drain within 2000 ms");
   return ETIMEDOUT;
 }
@@ -280,6 +286,7 @@ void on_connect_done(int result) {
   }
 }
 void on_link_lost(int reason) {
+  gHealth.note(AstonWifiHealth::Lost);
   log(6, "wifi-net: link lost: reason %d", reason);
   gAssocResult = kAssocFailed;
   post_link_down(true, reason);
@@ -295,36 +302,21 @@ void on_link_update(const nw_wifi_status *status) {
 struct Kinds { uint32_t arp, ip4, dhcp, ip6, other; } gKindsIn, gKindsOut;
 void note_frame(const uint8_t *e, size_t n, bool out) {
   Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
-  if (type == 0x0806) {
-    k.arp++; static unsigned shown[2];
-    if (n >= 42 && shown[out]++ < 12) log(6, "wifi-net: arp %s op %u %u.%u.%u.%u asks %u.%u.%u.%u", dir, e[21], e[28], e[29], e[30], e[31], e[38], e[39], e[40], e[41]);
-    return; }
+  if (type == 0x0806) { k.arp++; return; }
   if (type == 0x86dd) { k.ip6++; return; }
   if (type != 0x0800 || n < 34) { k.other++; return; }
   k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
-  if (ip[9] != 17 || n < 14 + ihl + 8) return;
+  if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17 || (ip[6] & 0x3f) || ip[7] || n < 14 + ihl + 8) return;
   const uint8_t *udp = ip + ihl; const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
-  if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68))) return;
-  k.dhcp++; const uint8_t *b = udp + 8; const size_t bl = n - (b - e); unsigned msg = 0;
-  for (size_t o = 240; bl >= 240 && o + 2 <= bl && b[o] != 255; o += b[o] ? 2 + b[o + 1] : 1) if (b[o] == 53 && o + 2 < bl) { msg = b[o + 2]; break; }
-  static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)
-    log(6, "wifi-net: dhcp %s type %u xid %02x%02x%02x%02x flags %02x%02x to %02x:%02x:%02x:%02x:%02x:%02x yiaddr %u.%u.%u.%u", dir, msg, b[4], b[5], b[6], b[7], b[10], b[11],
-        e[0], e[1], e[2], e[3], e[4], e[5], b[16], b[17], b[18], b[19]);
-  // An offer or acknowledgement: the network settings the server hands out (mask, router, name servers, lease), to tell a server that
-  // gives no IPv4 name server from a client that drops one.
-  if (out || (msg != 2 && msg != 5)) return;
-  char opts[124]; int at = 0;   // fits the 160-byte log line
-  for (size_t o = 240; o + 2 <= bl && b[o] != 255 && at >= 0 && at < static_cast<int>(sizeof opts) - 24; o += b[o] ? 2 + b[o + 1] : 1) {
-    if (!b[o]) continue;
-    const unsigned code = b[o], len = b[o + 1]; const uint8_t *v = b + o + 2;
-    if (o + 2 + len > bl) break;
-    if ((code == 1 || code == 3 || code == 6 || code == 54) && len >= 4)
-      for (unsigned i = 0; i + 4 <= len && at < static_cast<int>(sizeof opts) - 24; i += 4)
-        at += snprintf(opts + at, sizeof opts - at, " %u=%u.%u.%u.%u", code, v[i], v[i + 1], v[i + 2], v[i + 3]);
-    else if (code == 51 && len == 4) at += snprintf(opts + at, sizeof opts - at, " 51=%u", v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3]);
-    else at += snprintf(opts + at, sizeof opts - at, " %u", code);
-  }
-  log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
+  if (out && dp == 53) gHealth.note(AstonWifiHealth::DnsOut);
+  if (!out && sp == 53) gHealth.note(AstonWifiHealth::DnsIn);
+  if (out ? (sp != 68 || dp != 67) : (sp != 67 || dp != 68)) return;
+  const unsigned size = udp[4] << 8 | udp[5], total = ip[2] << 8 | ip[3];
+  if (size < 8 || total < ihl + size || 14 + ihl + size > n) return;
+  k.dhcp++;
+  const unsigned msg = gHealth.dhcp(udp + 8, size - 8, out, gMac);
+  static unsigned shown[2];
+  if (msg && shown[out]++ < 24) log(6, "wifi-net: dhcp %s type %u", dir, msg);
 }
 // Receive measurements (log-wifi=1; nothing is read or counted without it).
 inline uint64_t rx_now() { return gRxProfile ? mach_absolute_time() : 0; }
@@ -643,6 +635,7 @@ int apple80211(bool set, apple80211req &rq) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
+      if (nw_wifi_teardown_pending()) return EBUSY;
       if (gLinkSuppressed) {
         nw_wifi_status current; nw_wifi_status_get(&current);
         if (current.state >= NW_STA_AUTH) return EBUSY; // preserve pending teardown
@@ -672,23 +665,26 @@ int apple80211(bool set, apple80211req &rq) {
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: schedule kEvScanDone after ioctl return so iOS 27 Apple80211ScanAsync
       // (which waits for kEvScanDone when SHENG_WIFI_CAP_SCAN_DONE_EVENT is advertised) never stalls wifid's queue.
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+      const uint64_t now = continuous_ms();
+      uint64_t since = __atomic_load_n(&gLinkUpMs, __ATOMIC_ACQUIRE);
+      if (st.state == NW_STA_UP && !since) {
+        __atomic_compare_exchange_n(&gLinkUpMs, &since, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (!since) since = now;
+      }
+      const uint64_t age = now >= since ? now - since : 0;
+      const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
+      const bool held = nw_wifi_bss_count() > 0;
+      if ((scanType == kScanTypeCached && held) || (link == ShengWifiLinkUp && gHealth.protect(age)) ||
+          !sheng_wifi_scan_on_air(&gAir, link, age, held, mhz, frequencies, now)) {
+        // Preserve an earlier completion deadline if several clients ask in a row.
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24;
+        if (!gCachedScan) return ENOMEM;
+        if (__atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL)) return 0;
+        gScanCursor = 0; gResultsShown = 24;
         uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
         thread_call_enter_delayed(gCachedScan, at);
         return 0;
       }
-      // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
-      // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
-      // held results.
-      const uint64_t now = continuous_ms();
-      if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
-      const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-        static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
       gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
@@ -712,13 +708,18 @@ int apple80211(bool set, apple80211req &rq) {
       // Consult the physical snapshot too: a just-requested disconnect may not
       // have drained yet, even though getters already report the link as down.
       nw_wifi_status current; nw_wifi_status_get(&current);
-      if (current.state >= NW_STA_AUTH) {
+      if (current.state >= NW_STA_AUTH && !nw_wifi_teardown_pending()) {
         // A matching name does not authenticate the supplied credential.
         // Each explicit request must obtain its own authorization result.
         log(6, "wifi-net: switching network: draining state %u", current.state);
-        int error = drain_disconnect(); if (error) return error;
-        if (!gPower) return ENETDOWN;
+        disconnect_user();
       }
+      // A leave ioctl clears the visible station immediately. Do not enqueue
+      // a second leave when the first one is still owned by the worker.
+      if (current.state >= NW_STA_AUTH || nw_wifi_teardown_pending()) {
+        int error = wait_disconnect(); if (error) return error;
+      }
+      if (!gPower) return ENETDOWN;
       char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, a.key, a.key_length);
       // cipher 6: the daemon already derived the pairwise master key (32 bytes); the module takes it as 64 hex digits
       unsigned keyLength = a.key_length;
@@ -731,7 +732,7 @@ int apple80211(bool set, apple80211req &rq) {
       if (!r) sheng_wifi_wake();
       else { gAssocResult = kAssocFailed; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
-      return r ? EINVAL : 0; }
+      return r == -EBUSY ? EBUSY : r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
@@ -887,6 +888,7 @@ IOService *publish(IOService *service, IOService *provider, const char *name) {
   service->registerService();
   return service;
 }
+IOService *gWifiRegistry;
 void publish_registry(const char *ifname) {
   IOService *platform = IOService::getPlatform();
   if (IONetworkStack *stack = OSTypeAlloc(IONetworkStack)) {
@@ -902,7 +904,9 @@ void publish_registry(const char *ifname) {
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
-  if (!publish(wlan, controller, "ShengWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
+  // The permanent en0 worker owns the initial reference for its lifetime.
+  gWifiRegistry = publish(wlan, controller, "ShengWLAN");
+  if (!gWifiRegistry) log(3, "wifi-net: the interface service did not start");
   controller->release();
 }
 
@@ -960,23 +964,24 @@ void log_traffic() {
 // The interface's input thread made runnable and then never run while frames kept coming (i468: from 231 s on, a priority 81 thread with no
 // stack, so the DHCP answers never reached the client and the lease was lost). Checked every second: on a stall where that thread is, and
 // every processor asked to check its ASTs again, which is what a preemption signal that never arrived would have done.
+AstonWifiInputWatch gInputWatch{};
 void check_input() {
-  static uint64_t lastIn; static uint32_t lastFrames; static unsigned stalled;
-  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats); ifnet_stat(gIf, &stats);
-  const bool moving = stats.packets_in != lastIn, offered = gRxFrames != lastFrames;
-  lastIn = stats.packets_in; lastFrames = gRxFrames;
-  if (moving) {
-    if (stalled) { if (gStall.kicked) gStall.cleared++; log(6, "wifi-net: input moves again after %u s%s", stalled, gStall.kicked ? " and a kick" : ""); }
-    stalled = 0; gStall.kicked = false; return;
+  struct ifnet_stats_param stats; memset(&stats, 0, sizeof stats);
+  if (!gIf || ifnet_stat(gIf, &stats)) return;
+  const unsigned previous = gInputWatch.stalled;
+  const bool kick = gInputWatch.sample(stats.packets_in, gRxFrames);
+  const unsigned stalled = gInputWatch.stalled;
+  if (!stalled) {
+    if (previous && gStall.kicked) gStall.cleared++;
+    gStall.kicked = false; return;
   }
-  if (!offered) return;   // nothing new handed over: an idle link, not a stall
-  if (++stalled > gStall.longest) gStall.longest = stalled;
+  if (stalled > 3) return;
+  if (stalled > gStall.longest) gStall.longest = stalled;
   if (stalled == 1) gStall.count++;
-  if (stalled > 3) return;   // reported and kicked twice; the per-ten-seconds line keeps the counts
   char where[240];
   if (boot_kthread_report("dlil_input_en0", where, sizeof where)) log(6, "wifi-net: input thread not found");
   else for (size_t at = 0, n = strlen(where); at < n; at += 90) log(6, "wifi-net: input thread %u: %.90s", static_cast<unsigned>(at / 90), where + at);
-  if (stalled < 2) return;   // one quiet second can be a slow thread
+  if (!kick) return;
   char cpus[240]; const unsigned sent = boot_cpu_kick(cpus, sizeof cpus); gStall.kicks++; gStall.kicked = true;
   for (size_t at = 0, n = strlen(cpus); at < n; at += 90) log(6, "wifi-net: kick %u (%u sent) %u: %.90s", gStall.kicks, sent, static_cast<unsigned>(at / 90), cpus + at);
 }
@@ -1004,6 +1009,43 @@ void log_busy() {
 }
 
 // While joined, every 10 s: the address, the packet counts and the kinds of traffic (whoever made the join).
+#if !SHENG_WIFI_ETHERNET
+// 0 no usable IPv4 address, 1 link-local, 2 other. Do not export the address.
+uint32_t ipv4_state() {
+  ifaddr_t *list = nullptr;
+  if (!gIf || ifnet_get_address_list_family(gIf, &list, AF_INET) || !list) return 0;
+  uint32_t state = 0;
+  for (unsigned i = 0; list[i]; ++i) {
+    struct sockaddr_in a{};
+    if (ifaddr_address(list[i], reinterpret_cast<struct sockaddr *>(&a), sizeof a)) continue;
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(&a.sin_addr);
+    if (!b[0] || b[0] == 127) continue;
+    if (b[0] == 169 && b[1] == 254) state = 1;
+    else { state = 2; break; }
+  }
+  ifnet_free_address_list(list);
+  return state;
+}
+void publish_wifi_health(const nw_wifi_status &st, unsigned second) {
+  if (!gWifiRegistry) return;
+  static uint32_t prior = ~0u;
+  // Slow down registry sampling once the link has settled.
+  const uint64_t since = __atomic_load_n(&gLinkUpMs, __ATOMIC_ACQUIRE);
+  const uint64_t now = continuous_ms();
+  const uint32_t age = st.state == NW_STA_UP && since && now >= since ? static_cast<uint32_t>((now - since) / 1000) : 0;
+  if (prior == st.state && (st.state != NW_STA_UP || age >= 30) && second % 5) return;
+  prior = st.state;
+  uint32_t data[12 + AstonWifiHealth::Count] = {1, st.state, static_cast<uint32_t>(st.result),
+    static_cast<uint32_t>(nw_wifi_teardown_pending()), st.state == NW_STA_UP ? ipv4_state() : 0u,
+    age, gRxFrames, gRxErrors, gRxNoBuffer, gTxRefused, gStall.count, gStall.kicks};
+  for (unsigned i = 0; i < AstonWifiHealth::Count; ++i)
+    data[12+i] = gHealth.get(static_cast<AstonWifiHealth::Index>(i));
+  if (OSData *d = OSData::withBytes(data, sizeof data)) {
+    gWifiRegistry->setProperty("AstonWifiStats", d); d->release();
+  }
+}
+#endif
+
 void trafficLog(void *, wait_result_t) {
   uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
   for (unsigned second = 1;; ++second) {
@@ -1019,8 +1061,11 @@ void trafficLog(void *, wait_result_t) {
       log(6, "wifi-net: control rx %u tx %u accepted %llu dispatched %llu last %u status %u", control.rx_items, control.tx_items,
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
-    if (st.state != NW_STA_UP) continue;
-    check_input(); if (second % 10 == 0) log_traffic();
+#if !SHENG_WIFI_ETHERNET
+    publish_wifi_health(st, second);
+#endif
+    if (st.state != NW_STA_UP) { gInputWatch = {}; gStall.kicked = false; continue; }
+    check_input(); if (diagnostics && second % 10 == 0) log_traffic();
   }
 }
 

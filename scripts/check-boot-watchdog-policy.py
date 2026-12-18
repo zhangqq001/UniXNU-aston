@@ -38,8 +38,9 @@ struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
 static unsigned char written_data[4096];static size_t written_size;
+static int ids_arg=-1;
 static int setup_arg,data_reset_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];
-static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&data_reset_arg,4);return data_reset_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
+static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"aston-ids")){assert(n==4);if(ids_arg<0)return 0;memcpy(out,&ids_arg,4);return 1;}if(!strcmp(key,"sheng-lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"sheng-setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&data_reset_arg,4);return data_reset_arg!=0;}if(!strcmp(key,"sheng-data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"sheng-disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}assert(!strcmp(key,"sheng-disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
 static int copyin(uintptr_t s,void *d,size_t n){++calls;memcpy(d,(void *)s,n);return 0;}
 static int k_unlink(proc_t p,struct unlink_args *a,int32_t *r){(void)p;(void)r;++calls;assert(unlinks<2);strcpy(unlinked[unlinks++],(char*)a->path);return unlink_error;}
@@ -54,7 +55,7 @@ static int sys_close(proc_t p,struct close_args *a,int32_t *r){(void)p;(void)r;+
 '''
 main=r'''
 static unsigned char scratch[4096];
-static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=data_reset_arg=reset_arg=lite_arg=unlink_error=unlinks=0;}
+static void reset(void){ids_arg=-1;enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=data_reset_arg=reset_arg=lite_arg=unlink_error=unlinks=0;}
 static int run(void){return sheng_boot_watchdog_policy(NULL,(uintptr_t)scratch);}
 int main(void){
  reset();enabled=0;assert(!run()&&!calls);
@@ -73,10 +74,19 @@ int main(void){
  reset();close_error=EIO;assert(run()==EIO&&closes==1&&opens==1);
  reset();marker_exists=1;assert(!run()&&opens==2&&closes==1);
  /* sheng-lite=1 adds the built-in jobs, with or without other options. */
- reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.aonsensed</key><true/>")&&strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.sosd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spaceattributiond</key><true/>")&&strstr((char*)written_data,"<key>com.apple.coresymbolicationd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spindump</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
+ reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&!strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.aonsensed</key><true/>")&&strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.sosd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spaceattributiond</key><true/>")&&strstr((char*)written_data,"<key>com.apple.coresymbolicationd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spindump</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
  reset();lite_arg=1;strcpy(jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
- /* Compare the complete sch3 and sch4 policy bytes, with the default audio override. */
+ /* The account profile changes only the IDS entry. Retain explicit overrides. */
+ const char *ids="<key>com.apple.identityservicesd</key><true/>";
+ reset();lite_arg=1;strcpy(jobs,"com.apple.identityservicesd");assert(!run()&&strstr((char*)written_data,ids));
  reset();lite_arg=1;strcpy(jobs,"com.apple.audiomxd");assert(!run());
+ assert(!strstr((char*)written_data,ids)&&strstr((char*)written_data,"com.apple.locationd")&&strstr((char*)written_data,"com.apple.CommCenter"));
+ char normal[sizeof(written_data)];memcpy(normal,written_data,written_size);normal[written_size]=0;
+ reset();lite_arg=1;ids_arg=0;strcpy(jobs,"com.apple.audiomxd");assert(!run());
+ char *legacy=strstr((char*)written_data,ids);assert(legacy);
+ memmove(legacy,legacy+strlen(ids),strlen(legacy+strlen(ids))+1);
+ assert(!strcmp(normal,(char*)written_data));
+ reset();lite_arg=1;ids_arg=0;strcpy(jobs,"com.apple.audiomxd");assert(!run());
  assert(!strstr((char*)written_data,"com.apple.cameracaptured"));
  char baseline[sizeof(written_data)];memcpy(baseline,written_data,written_size);baseline[written_size]=0;
  reset();lite_arg=2;strcpy(jobs,"com.apple.audiomxd");assert(!run());
@@ -103,4 +113,4 @@ with tempfile.TemporaryDirectory(prefix='watchdog-policy-') as td:
     (out/'test.c').write_text(prefix+body+main)
     subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(out/'test.c'),'-o',str(out/'test')],check=True,timeout=45)
     subprocess.run([str(out/'test')],check=True,timeout=10)
-print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, no overwrite, partial-write/close failures, marker and cleanup')
+print('PASS: production policy initializer, IDS default and fallback, opt-in gate, exact content, ownership/mode checks, no overwrite, partial-write/close failures, marker and cleanup')

@@ -1,0 +1,81 @@
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -77,4 +77,5 @@
+ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const char *pass, size_t plen);   /* pass NULL: open network */
+ void nw_wifi_disconnect(void);
++int nw_wifi_teardown_pending(void); /* queued, dispatching or changing radio power */
+ void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
+ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -49,4 +49,5 @@
+ static unsigned tx_count, tx_bytes, epoch;
+ static bool stopping;
++static bool teardown_active;
+ static bool scan_ack_pending;
+ static struct work_struct transmit_work;
+@@ -209,5 +210,5 @@
+ }
+ int nw_mainline_init(void) {
+-  spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
++  spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
+   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
+   memset(&radio, 0, sizeof(radio)); radio.enabled = true; scan_waiting = false; scan_deadline = 0;
+@@ -235,4 +236,15 @@
+   lx_shared_spin_unlock(&boundary_lock); return 0;
+ }
++/* A disconnect clears the visible link before the station worker sends it.
++ * Sample this predicate under the same lock as the one-slot UI mailbox. */
++static bool teardown_pending_locked(void) {
++  return radio.pending || teardown_active || ui.operation == NW_CONTROL_DISCONNECT_REQUEST;
++}
++int nw_wifi_teardown_pending(void) {
++  lx_shared_spin_lock(&boundary_lock);
++  int pending = !stopping && teardown_pending_locked();
++  lx_shared_spin_unlock(&boundary_lock);
++  return pending;
++}
+ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
+   if (!ssid || !length || length > 32 || password_length > 64 ||
+@@ -240,4 +252,6 @@
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
++  /* Recheck after the board wait. A concurrent leave must not be overwritten. */
++  if (teardown_pending_locked()) { lx_shared_spin_unlock(&boundary_lock); return -EBUSY; }
+   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+@@ -388,5 +402,8 @@
+   }
+   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
+-  pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
++  pending = ui; bool power_changing = radio.pending;
++  const bool leaving = pending.operation == NW_CONTROL_DISCONNECT_REQUEST;
++  if (!power_changing && leaving) teardown_active = true;
++  lx_shared_spin_unlock(&boundary_lock);
+   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+@@ -416,7 +433,10 @@
+     }
+     if (!result) result = nw_cfg80211_event_send(&b);
+-    if (!result) {
++    /* Already disconnected or powered down is terminal. Keep retryable work. */
++    const bool done = !result || (leaving && (result == -ENOTCONN || result == -ERFKILL));
++    if (done || leaving) {
+       lx_shared_spin_lock(&boundary_lock);
+-      if (!memcmp(&ui, &pending, sizeof(ui))) {
++      if (leaving) teardown_active = false;
++      if (done && !memcmp(&ui, &pending, sizeof(ui))) {
+         memzero_explicit(&ui, sizeof(ui));
+         if (pending.operation == NW_CONTROL_SCAN_REQUEST && status.state == NW_STA_IDLE) status.state = NW_STA_SCANNING;
+--- a/README.md
++++ b/README.md
+@@ -4,4 +4,9 @@
+ through wpa_supplicant 2.12. Board callbacks provide power, PCIe, BAR access,
+ MSI, DMA, firmware loading and the native network interface.
++
++The Aston backport exposes nw_wifi_teardown_pending() for the board join path.
++A low station state can precede dispatch of a queued disconnect. Wait until
++the radio is stable and this query is clear. A concurrent disconnect returns
++-EBUSY from nw_wifi_connect() and keeps the disconnect in the mailbox.
+ 
+ [Component documentation](https://unixnu.com/drivers/ath12k-wifi) describes

@@ -7,7 +7,7 @@ import subprocess
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "package/WifiNet.cpp").read_text()
-production = "void release_rx_spares()" + source.split("void release_rx_spares()", 1)[1].split("const struct nw_wifi_events gEvents", 1)[0]
+production = "void free_rx_list(mbuf_t list)" + source.split("void free_rx_list(mbuf_t list)", 1)[1].split("const struct nw_wifi_events gEvents", 1)[0]
 out = root / "build/wifi-rx"
 out.mkdir(parents=True, exist_ok=True)
 prefix = r'''
@@ -30,7 +30,14 @@ static int gIf = 1;
 static uint32_t gRxFrames, gRxErrors; static int gRxLastError;
 static uint32_t gRxNoBuffer, gRxChains, gRxLongest;
 static mbuf_t gRxHead, gRxTail;
-static mbuf_t gRxSpare;
+static mbuf_t gRxSpare,gRxSpareParked;
+static uint32_t gRxBatchSizes[7];
+static bool gRxProfile;
+struct {uint64_t input,alloc,copy;} gRxTime;
+static uint64_t rx_now() {return 0;}
+static size_t mbuf_len(mbuf_t m){return m->length;}
+static void note_order(const uint8_t *,size_t){}
+
 static uint32_t gRxBulkAllocations, gRxAllocRetries;
 static uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch;
 static unsigned live, input_calls, reported_packets, reported_bytes;
@@ -110,12 +117,12 @@ int main() {
   assert(gRxNoBuffer == 1 && !gRxHead && !live);
   on_rx(a.data(), a.size());
   assert(gRxSpare && live == 16);
-  release_rx_spares(); fail_allocation = true;
+  free_rx_list(gRxSpare); gRxSpare=nullptr;fail_allocation = true;
   on_rx(a.data(), a.size()); fail_allocation = false;
   assert(gRxAllocRetries == 1 && gRxNoBuffer == 2 && !gRxSpare && !gRxHead && !live);
   const auto accepted = gRxFrames; input_error = EIO;
   for (unsigned i = 0; i < 3; i++) on_rx(a.data(), a.size());
-  flush_rx(); assert(gRxErrors == 3 && gRxLastError == EIO && gRxFrames == accepted && !live);
+  flush_rx(); assert(gRxSpareParked && live == 13); age_rx_spares(); assert(live == 13); age_rx_spares(); assert(gRxErrors == 3 && gRxLastError == EIO && gRxFrames == accepted && !live);
   const auto calls = input_calls; on_rx(b.data(), 13); gIf = 0; on_rx(a.data(), a.size()); flush_rx();
   assert(input_calls == calls && !gRxHead && !live);
   puts("PASS: production RX batching, 16-packet refill, spare cleanup, pressure flush/retry, packet chains, alignment and input-error ownership");

@@ -1,0 +1,23 @@
+--- a/docs/drivers/ath12k-wifi.md
++++ b/docs/drivers/ath12k-wifi.md
+@@ -15,4 +15,9 @@
+ Follow the [network adaptation procedure](/porting/network) for board inputs
+ and build integration. The [catalog](/reference/components) records dependencies.
++
++The Aston device patch exposes `nw_wifi_teardown_pending()` on its pinned
++driver. Before a new join, the board waits up to two seconds for queued
++disconnects and radio changes to drain. An idle station alone can still have
++a pending disconnect. A timeout leaves the old request intact.
+ 
+ ## Runtime and performance
+--- a/docs/zh/drivers/ath12k-wifi.md
++++ b/docs/zh/drivers/ath12k-wifi.md
+@@ -15,4 +15,8 @@
+ 按[网络适配流程](/zh/porting/network)准备板级输入并接入构建，
+ 依赖项见[组件目录](/zh/reference/components)。
++
++Aston 在固定版本的驱动中补入了 `nw_wifi_teardown_pending()`。工作线程发出断开请求前，
++站点就可能显示空闲。重新连接前，主板最多等两秒，确认断开和电源切换已经处理。
++超时会保留原来的请求。
+ 
+ ## 运行路径与性能

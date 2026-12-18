@@ -26,7 +26,7 @@ notifications = 'void post_event(' + section('void post_event(', '// ---- what t
 callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
-scan = 'int scan(apple80211req &rq) { nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
+scan = 'int scan(apple80211req &rq) {int type=kScanReq; union Out {uint8_t raw[5120];} out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
 auth = 'int auth(apple80211req &rq) { uint32_t w[4]{}; w[0]' + section('case kAuthType: w[0]', 'case kPowerSave:') + '}\n'
 
 prefix = r'''
@@ -37,9 +37,20 @@ prefix = r'''
 #include <cstdio>
 #include <vector>
 #include "nw_abi.h"
+#include "WifiScan.h"
+#include "WifiScanResult.h"
+#include "WifiScanPolicy.h"
+#include "AstonWifiHealth.h"
+static AstonWifiHealth gHealth{};
+static uint64_t gLinkUpMs;
+static uint64_t continuous_ms() { return 125000; }
+static sheng_wifi_air gAir{};
+static bool gKeepJoin;
+static constexpr int kScanReq=10, kScanTypeCached=3;
+
 using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
-struct apple80211req { uint32_t req_len; user_addr_t req_data; };
+struct apple80211req { uint32_t req_len; user_addr_t req_data; bool req_kernel = false; };
 static bool copy_fault, gUserJoin, gKeyed, had_bssid, had_key;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
 static int gAssocResult, calls, connect_error;
@@ -48,9 +59,12 @@ static bool disconnect_queued, hold_disconnect;
 static unsigned sleep_ms;
 static nw_wifi_status physical;
 static void nw_wifi_status_get_mock(nw_wifi_status *st) { *st = physical; }
-static void nw_wifi_disconnect_mock() { ++disconnects; disconnect_queued = true; }
+// The real driver clears its public status *before* its worker dispatches leave.
+static void nw_wifi_disconnect_mock() { ++disconnects; physical.state = NW_STA_IDLE; disconnect_queued = true; }
+static int nw_wifi_teardown_pending_mock() { return disconnect_queued; }
+#define nw_wifi_teardown_pending nw_wifi_teardown_pending_mock
 static int power_calls, last_power;
-static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
+static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; disconnect_queued = true; }
 static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
@@ -61,9 +75,9 @@ static void *thread_call_allocate(void (*)(void *, void *), void *) { return rei
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
 static int nw_wifi_bss_count_mock() { return 0; }
-static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
+static int nw_wifi_scan_mock(const uint8_t *, size_t length, const uint32_t *, unsigned) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
-#define nw_wifi_scan nw_wifi_scan_mock
+#define nw_wifi_scan_frequencies nw_wifi_scan_mock
 static void IOSleep(unsigned ms) {
     sleep_ms += ms;
     if (disconnect_queued && !hold_disconnect) { physical.state = NW_STA_IDLE; disconnect_queued = false; }
@@ -108,6 +122,7 @@ static int copy_out(const apple80211req &rq, const void *src, size_t size) {
 }
 static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_t *bssid,
                            const char *key, size_t key_length) {
+    assert(!disconnect_queued);
     ++calls; seen_ssid_length = length; seen_key_length = key_length;
     assert(length <= sizeof seen_ssid && key_length <= sizeof seen_key);
     memcpy(seen_ssid, ssid, length); had_bssid = bssid != nullptr; had_key = key != nullptr;
@@ -203,7 +218,11 @@ int main() {
     wire[0x14] = 't'; physical.state = NW_STA_UP; wire[0x34] ^= 1; hold_disconnect = true;
     const unsigned before_sleep = sleep_ms;
     assert(associate(rq) == ETIMEDOUT && calls == queued + 2 && sleep_ms - before_sleep == 2000);
-    wire[0x34] ^= 1; hold_disconnect = false; disconnect_queued = false;
+    assert(physical.state == NW_STA_IDLE && disconnect_queued && disconnects == 3);
+    assert(scan(rq) == EBUSY && disconnect_queued);
+    wire[0x34] ^= 1; hold_disconnect = false;
+    assert(associate(rq) == 0 && disconnects == 3 && sleep_ms - before_sleep == 2010);
+    physical.state = NW_STA_UP; on_connect_done(NW_RES_OK);
     gLinkSuppressed = false; calls = queued; sent.clear(); disconnects = 0;
     physical.state = NW_STA_KEYS; gAssocResult = 2;
     assert(associate(rq) == 0 && calls == queued + 1 && gAssocResult == 0);
@@ -230,6 +249,10 @@ int main() {
     assert(associate(rq) == 0 && calls == queued + 1 && !gLinkSuppressed); // drain, then rejoin
     physical.state = NW_STA_UP; on_connect_done(NW_RES_OK);
     sent.clear(); disconnect_user(); assert(!(if_flags & IFF_RUNNING) && sent.size() == 4);
+    const int leaves = disconnects;
+    const unsigned before_retry = sleep_ms;
+    assert(associate(rq) == 0 && disconnects == leaves && sleep_ms == before_retry + 10);
+    physical.state = NW_STA_UP; on_connect_done(NW_RES_OK);
     gLinkSuppressed = false; sent.clear(); on_link_lost(16);
     assert(sent.size() == 4 && sent[1].data[32] == 1 && gAssocResult == 2);
     memcpy(&result, sent[1].data.data() + 36, 4); assert(result == 16);
@@ -242,10 +265,16 @@ int main() {
     uint32_t radio[6]{}; apple80211req rr = {sizeof radio, reinterpret_cast<user_addr_t>(radio)};
     assert(power_get(rr) == 0 && radio[2] == 0);
     physical.state = NW_STA_IDLE; assert(power_get(rr) == 0 && radio[2] == 1);
-    uint8_t scan_wire[128]{}; apple80211req sr = {sizeof scan_wire, reinterpret_cast<user_addr_t>(scan_wire)};
+    uint8_t scan_wire[5120]{}; apple80211req sr = {sizeof scan_wire, reinterpret_cast<user_addr_t>(scan_wire)};
     scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !gScanning);
     scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
     gPower = false; assert(scan(sr) == ENETDOWN && scan_calls == 2);
+    gPower = true; physical.state = NW_STA_UP; gScanning = 0; gLinkUpMs = continuous_ms() - 4000;
+    assert(scan(sr) == 0 && scan_calls == 2 && gScanning); // no cached BSS, still on channel
+    gScanning = 0; gLinkUpMs = continuous_ms() - 17000; gHealth.set(AstonWifiHealth::Waiting,1);
+    assert(scan(sr) == 0 && scan_calls == 2 && gScanning); // slow DHCP server
+    gScanning = 0; gLinkUpMs = continuous_ms() - 30000;
+    assert(scan(sr) == 0 && scan_calls == 3 && gScanning); // bounded, allow another network
     gPower = true; gLinkSuppressed = false; gAssocModern = true; physical.state = NW_STA_IDLE;
     sent.clear(); on_connect_done(NW_RES_OK);
     assert(sent.empty()); // A callback cannot manufacture authorization from an idle snapshot.
@@ -260,7 +289,7 @@ int main() {
 unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + notifications + callbacks + power + power_get + scan + auth + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'),
+                '-fsanitize=address,undefined', '-I', str(root/'package'),'-I', str(root / 'drivers/Ath12kWifi/include'),
                 str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
 subprocess.run([str(out / 'test')], check=True)
 (out / 'report.json').write_text(json.dumps({
