@@ -87,16 +87,46 @@ jobs:
             ~/Library/Caches/pip
             ~/Library/Caches/Homebrew
           key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}tools-macos26-rust1.98-v1
+      - name: Intel host bottles
+        if: runner.arch == 'X64'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_FROM_API: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: |
+          # This core revision has Intel bottles for all seven packages. Use only
+          # binary packages on the disposable runner, never a source build of LLVM.
+          revision=7f73549a6b35823ee7f471db5055ff2ba944f1c8
+          core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          if [ ! -d "$core/.git" ]; then
+            git init -q "$core"
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+          fi
+          git -C "$core" fetch -q --depth=1 https://github.com/Homebrew/homebrew-core.git "$revision"
+          git -C "$core" checkout -q --detach "$revision"
+          test "$(git -C "$core" rev-parse HEAD)" = "$revision"
+          brew install --force-bottle dtc mtools bison spirv-headers spirv-tools glslang shaderc
+          # UniXNU board drivers resolve llvm-nm and llvm-objcopy via brew --prefix llvm.
+          llvm="$(brew --prefix llvm@20)"
+          test -x "$llvm/bin/llvm-objcopy"
+          prefix="$(brew --prefix)"
+          if [ ! -e "$prefix/opt/llvm" ]; then ln -s "$llvm" "$prefix/opt/llvm"; fi
+          test -x "$(brew --prefix llvm)/bin/llvm-nm"
       - name: tools
+        timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # GitHub's release download answered 504 to brew for ipsw's archive in two runs (42464807991, 42470712683): retry, and if
           # ipsw is still missing take the same archive through the GitHub API, which kept working, checked against its SHA-256.
-          for attempt in 1 2 3; do
-            brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw && break
-            echo "::warning::brew install failed (attempt $attempt)"; sleep 45
-          done
+          if [ "$RUNNER_ARCH" != X64 ]; then
+            for attempt in 1 2 3; do
+              brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw && break
+              echo "::warning::brew install failed (attempt $attempt)"; sleep 45
+            done
+          fi
           if ! command -v ipsw >/dev/null; then
             dir="$RUNNER_TEMP/ipsw"
             case "$(uname -m)" in
@@ -119,14 +149,24 @@ jobs:
           } >> "$GITHUB_PATH"
           # The Metal runtime build (Mesa Turnip and the translator) needs this Rust toolchain (the reference board's workflow).
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          if [ "$RUNNER_ARCH" = X64 ]; then
+            # rust-lld is the LLVM multi-target linker bundled with this toolchain.
+            host=$(rustc +1.98.0 -vV | awk '/^host:/{print $2}')
+            linker=$(rustc +1.98.0 --print sysroot)/lib/rustlib/$host/bin/rust-lld
+            test -x "$linker"
+            bin="$RUNNER_TEMP/aston-lld"
+            mkdir -p "$bin"
+            ln -s "$linker" "$bin/ld.lld"
+            ln -s "$linker" "$bin/lld-link"
+            "$bin/ld.lld" --version
+            "$bin/lld-link" --version
+            echo "$bin" >> "$GITHUB_PATH"; export PATH="$bin:$PATH"
+          fi
           # Fail fast, naming the tool, before the long build.
           export PATH="$HOME/.cargo/bin:$prefix/opt/llvm/bin:$prefix/opt/lld/bin:$prefix/opt/bison/bin:$PATH"
           ok=1
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw bison glslangValidator glslc spirv-val ld.lld lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
-          done
-          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            [ -f "$prefix/opt/llvm/bin/$t" ] || [ -f "$prefix/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
           done
           [ -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h ] || { echo "missing Font.h"; ok=0; }
           [ "$ok" = 1 ]
@@ -282,7 +322,7 @@ jobs:
         run: |
           trap 'df -h . || true' EXIT
           ./unixnu defconfig aston_ios27_defconfig -D ../UniXNU-aston
-          ./unixnu fetch -D ../UniXNU-aston
+          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily IOHIDFamily -D ../UniXNU-aston
           ./unixnu ipsw fetch -D ../UniXNU-aston
           # One invocation: a new Data seed (--init-data) is made before the kernel, which binds its volume UUID.
           args=()
