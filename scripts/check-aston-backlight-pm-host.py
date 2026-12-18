@@ -22,6 +22,7 @@ XNU/IOKit/mach host runtime in a temporary directory and checks:
 """
 import argparse
 import os
+import platform
 from pathlib import Path
 import stat
 import subprocess
@@ -1086,6 +1087,32 @@ int main() {
 '''
 
 
+def host_source(src, tmp):
+    """Use the harness's nanosecond clock and fenced mock registers off ARM."""
+    if platform.machine() in ('aarch64', 'arm64'):
+        return src
+    body = src.read_text()
+    for op in ('dsb sy', 'dmb ish'):
+        body = body.replace(f'__asm__ volatile("{op}" ::: "memory");',
+                            '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+    for dst in ('now', 'v'):
+        body = body.replace(r'__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(' + dst + '));',
+                            dst + ' = mach_absolute_time();')
+    for dst in ('frequency', 'autoFrequency'):
+        body = body.replace('__asm__ volatile("mrs %0, cntfrq_el0":"=r"(' + dst + '));',
+                            dst + ' = 1000000000ULL;')
+    if platform.system() == 'Linux' and src.name == 'LegacyDisplayProbe.cpp':
+        # The two counter traces use uint64_t, which is unsigned long on x86-64 Linux.
+        body = '#include <inttypes.h>\n' + ''.join(
+            line.replace('%llu', '%" PRIu64 "') if 'printf("sheng-fb: frame ' in line
+            or 'printf("sheng-fb: copy ' in line else line for line in body.splitlines(keepends=True))
+    # extra.cpp also includes "package/HidInputProbe.cpp" from this directory.
+    path = tmp / 'package' / src.name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(body)
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--cxx', default='clang++')
@@ -1122,7 +1149,11 @@ def main():
         objs = []
         for src in sources:
             obj = tmp / (src.stem + '.o')
-            subprocess.run([args.cxx, *cflags, '-c', str(src), '-o', str(obj)], check=True)
+            if platform.system() == 'Darwin' and platform.machine() == 'x86_64':
+                # Assemble the real instructions as well as running the native simulation.
+                subprocess.run([args.cxx, *cflags, '-arch', 'arm64', '-c', str(src),
+                                '-o', str(tmp / (src.stem + '.arm64.o'))], check=True)
+            subprocess.run([args.cxx, *cflags, '-c', str(host_source(src, tmp)), '-o', str(obj)], check=True)
             objs.append(obj)
 
         # Verify AppleARMBacklight's new globals live in DATA/BSS and don't invent extra __mod_init_func entries.
