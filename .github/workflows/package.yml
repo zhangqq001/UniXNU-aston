@@ -145,6 +145,11 @@ jobs:
           for p in ../UniXNU-aston/unixnu-patches/*.patch; do echo "apply $p"; git apply "$p"; done
           for d in ../UniXNU-aston/unixnu-patches/*/; do
             c=$(basename "$d"); path=drivers/$c
+            # The board owns this checkout. Patch exactly the copy used by the kernel.
+            if [ "$c" = Ath12kWifi ]; then
+              path=../UniXNU-aston/drivers/Ath12kWifi
+              test "$(git -C "$path" rev-parse HEAD)" = 61c3fac122ccfdc54c4adc70eae93c545918928c
+            fi
             [ -d "$path" ] || path=kits/$c
             [ -d "$path" ] || { echo "no component checkout for $c"; exit 1; }
             for p in "$d"*.patch; do echo "apply $p in $path"; git -C "$path" apply "$(pwd)/$p"; done
@@ -204,6 +209,10 @@ jobs:
           PY
       - name: host checks
         run: |
+          for check in wifi-teardown wifi-association wifi-health wifi-rx wifi-control; do
+            python3 "UniXNU-aston/scripts/check-$check.py"
+          done
+          python3 UniXNU-aston/scripts/check-aston-gpu-host.py "$GITHUB_WORKSPACE/UniXNU/drivers/GopFramebuffer"
           python3 UniXNU-aston/scripts/check-aston-camera-host.py
           python3 UniXNU-aston/scripts/check-aston-gauge-host.py
           python3 UniXNU-aston/scripts/check-boot-watchdog-policy.py
@@ -254,6 +263,8 @@ jobs:
           # The Wi-Fi stack in the kernel (build-gop-legacy-display-27.py): room for its 75 KiB of __DATA comes from ShengUfs'
           # scratch buffer, now allocated at run time. Its firmware is not part of this build (root image object "Wifi").
           ASTON_WIFI: "1"
+          ATH12K_WIFI_DIR: ${{ github.workspace }}/UniXNU-aston/drivers/Ath12kWifi
+          RUSTUP_TOOLCHAIN: "1.98.0"
         run: |
           trap 'df -h . || true' EXIT
           ./unixnu defconfig aston_ios27_defconfig -D ../UniXNU-aston
@@ -274,9 +285,35 @@ jobs:
         # (sheng-rerun-migration=1, aston-migration-rerun.patch) are out of the menu; the kernel still takes their arguments.
         run: |
           python3 UniXNU-aston/scripts/aston-payload-menu.py "$WORK/payload/payload.img" \
+            --variant "xnu-noids|iOS previous service policy|aston-ids=0" \
             --variant "xnu-idle3|iOS deep idle (cooler CPU)|armcpu-idle=3" \
             --variant "xnu-120hz|iOS 120Hz (high refresh)|vsync=120" \
             --variant "xnu-diag|iOS diag (full logs)|log-gpu=1 log-display=1 log-power=1 log-input=1 log-bluetooth=2 log-wifi=1"
+      - name: Verify kernel features and fallback menu
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, tomllib
+          root = pathlib.Path(os.environ["WORK"])
+          kernel = (root / "kernel/kernel.macho").read_bytes()
+          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats"):
+              if tag not in kernel:
+                  raise SystemExit(f"Missing feature marker {tag.decode()}")
+          img = root / "payload/payload.img"
+          menu = tomllib.loads(subprocess.check_output(["mtype", "-i", img, "::/EFI/UniXNU/unixnu.toml"]).decode())
+          entries = {e["id"]:e for e in menu["entry"]}
+          args = entries["xnu"]["args"].split()
+          if not {"sheng-wifi=5", "aston-camera=1"}.issubset(args):
+              raise SystemExit("Disabled Wi-Fi or camera")
+          if entries["xnu-noids"]["args"].split() != args + ["aston-ids=0"]:
+              raise SystemExit("Unexpected compatibility profile")
+          if entries["slot-b"]["title"] != "Switch to Android (Slot A)":
+              raise SystemExit("Missing Android return entry")
+          if json.loads((root/"payload/payload.json").read_text())["kernel_args"].split() != args:
+              raise SystemExit("Boot arguments differ from the build report")
+          PY
+          cd "$WORK"
+          shasum -a 256 payload/payload.img kernel/kernel.macho > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
       - uses: actions/cache/save@v4
         if: always() && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
         with:
@@ -352,7 +389,7 @@ jobs:
           cert="$RUNNER_TEMP/recipient.pem"
           printf '%s' "$CERT_DER_B64" | "$ssl" base64 -d -A | "$ssl" x509 -inform DER -out "$cert"
           cd "$WORK"
-          tar -czf - kernel/kernel.macho payload/payload.img payload/payload.json payload/payload.img.menu.json |
+          tar -czf - SHA256SUMS payload/payload.img payload/payload.json payload/payload.img.menu.json kernel/kernel.macho |
             "$ssl" cms -encrypt -binary -stream -aes-256-cbc -outform DER -out aston-ios27.tar.gz.cms "$cert"
       - name: encrypted images
         if: inputs.artifact_cert != ''
@@ -370,6 +407,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           path: |
+            ${{ env.WORK }}/SHA256SUMS
             ${{ env.WORK }}/kernel/kernel.macho
             ${{ env.WORK }}/payload/payload.img
             ${{ env.WORK }}/payload/payload.json
