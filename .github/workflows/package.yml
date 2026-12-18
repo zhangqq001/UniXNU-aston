@@ -152,12 +152,21 @@ jobs:
           if [ "$RUNNER_ARCH" = X64 ]; then
             # rust-lld is the LLVM multi-target linker bundled with this toolchain.
             host=$(rustc +1.98.0 -vV | awk '/^host:/{print $2}')
-            linker=$(rustc +1.98.0 --print sysroot)/lib/rustlib/$host/bin/rust-lld
+            sysroot=$(rustc +1.98.0 --print sysroot)
+            linker="$sysroot/lib/rustlib/$host/bin/rust-lld"
             test -x "$linker"
+            test -f "$sysroot/lib/libLLVM.dylib"
+            # Apple's loader cannot resolve the toolchain-relative LLVM library
+            # via an external symlink. Set the search path only for rust-lld.
             bin="$RUNNER_TEMP/aston-lld"
             mkdir -p "$bin"
-            ln -s "$linker" "$bin/ld.lld"
-            ln -s "$linker" "$bin/lld-link"
+            for tool in ld.lld lld-link; do
+              flavor=gnu
+              if [ "$tool" = lld-link ]; then flavor=link; fi
+              printf '#!/bin/bash\nexport DYLD_LIBRARY_PATH="%s/lib"\nexec "%s" -flavor %s "$@"\n' \
+                "$sysroot" "$linker" "$flavor" > "$bin/$tool"
+              chmod +x "$bin/$tool"
+            done
             "$bin/ld.lld" --version
             "$bin/lld-link" --version
             echo "$bin" >> "$GITHUB_PATH"; export PATH="$bin:$PATH"
