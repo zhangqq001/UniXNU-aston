@@ -276,6 +276,8 @@ jobs:
           # Keep Homebrew LLVM on PATH for the board's object file utilities.
           if [ "$RUNNER_ARCH" = X64 ]; then
             export PATH="$(dirname "$(xcrun --sdk macosx --find clang)"):$PATH"
+            export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+            test -f "$SDKROOT/usr/lib/libSystem.tbd"
             clang --version
             printf 'int main(void) { return 0; }\n' |
               clang -x c - -fsanitize=address,undefined -o "$RUNNER_TEMP/sanitizer-test"
