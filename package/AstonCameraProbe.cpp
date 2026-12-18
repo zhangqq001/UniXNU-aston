@@ -980,13 +980,15 @@ struct HardwareCci {
         return SetParam | (static_cast<uint32_t>(addr7 & 0x7fu) << 4) | (3u << 16);
     }
 
-    int read16(uint8_t addr7, uint16_t reg, uint16_t &valOut) {
+    int read16(uint8_t addr7, uint16_t reg, uint16_t &valOut, bool byteAddress = false) {
         if (!io.base) return -5;
+        if (byteAddress && reg > 0xffu) return -22;
         if (io.read(queue(kCciM0Q0CurWords)) != 0) return -16;
         io.write(queue(kCciM0Q0LoadData), setParam(addr7));
         io.write(queue(kCciM0Q0LoadData), Lock);
-        io.write(queue(kCciM0Q0LoadData), WriteNoStop | (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8)
-                 | (static_cast<uint32_t>(reg & 0xffu) << 16));
+        const uint32_t address = byteAddress ? (1u << 4) | (static_cast<uint32_t>(reg) << 8)
+            : (2u << 4) | (static_cast<uint32_t>(reg >> 8) << 8) | (static_cast<uint32_t>(reg & 0xffu) << 16);
+        io.write(queue(kCciM0Q0LoadData), WriteNoStop | address);
         io.write(queue(kCciM0Q0LoadData), Read | (2u << 4));
         io.write(queue(kCciM0Q0LoadData), Unlock);
         const int rc = run(second() ? 1u << 12 : kCciIrqRdDone);
@@ -1014,6 +1016,25 @@ struct HardwareCci {
         return chip == route.chipId ? 0 : -8;
     }
 
+    // JD5516W has an 8-bit subaddress. Never send these commands using
+    // the sensor's 16-bit address encoding or the EEPROM slave address.
+    int writeLens(uint8_t reg, uint16_t value, bool dac) {
+        if (!io.base || mode != ASTON_CAM_MODE_IMX890) return -19;
+        if (dac ? (reg != 3 || value > 1023u) :
+            ((reg != 2 && reg != 6 && reg != 7 && reg != 8) || value > 255u)) return -22;
+        if (io.read(queue(kCciM0Q0CurWords)) != 0) return -16;
+        const uint32_t data = dac ? (static_cast<uint32_t>(value >> 8) << 16)
+                                      | (static_cast<uint32_t>(value & 0xffu) << 24)
+                                  : static_cast<uint32_t>(value) << 16;
+        io.write(queue(kCciM0Q0LoadData), setParam(0x0c));
+        io.write(queue(kCciM0Q0LoadData), Lock);
+        io.write(queue(kCciM0Q0LoadData), Write | ((dac ? 3u : 2u) << 4)
+                 | (static_cast<uint32_t>(reg) << 8) | data);
+        io.write(queue(kCciM0Q0LoadData), Unlock);
+        io.write(queue(kCciM0Q0LoadData), Report | (1u << 8));
+        return run(kCciIrqReport);
+    }
+
     int writeReg(uint8_t addr7, uint16_t reg, uint16_t val, uint8_t valueBytes) {
         if (!io.base) return -5;
         if (valueBytes != 1 && valueBytes != 2) return -22;
@@ -1036,6 +1057,76 @@ struct HardwareCci {
         io.write(queue(kCciM0Q0LoadData), Unlock);
         io.write(queue(kCciM0Q0LoadData), Report | (1u << 8));
         return run(second() ? 1u << 16 : kCciIrqReport);
+    }
+};
+
+// Only the streaming QTech IMX890 on CCI0 master 0 has this actuator.
+// All calls are serialized by the engine lock. A failed operation is
+// latched until power-down and never becomes a sensor grab failure.
+struct WideFocus {
+    AstonCamFocus state{};
+
+    static uint16_t le16(uint16_t word) {
+        return static_cast<uint16_t>((word >> 8) | (word << 8));
+    }
+
+    int prepare(HardwareCci &cci) {
+        uint16_t macro = 0, infinity = 0, reference = 0, valid = 0;
+        int rc = cci.read16(0x50, 0x92, macro);
+        if (!rc) rc = cci.read16(0x50, 0x94, infinity);
+        if (!rc) rc = cci.read16(0x50, 0x96, reference);
+        if (!rc) rc = cci.read16(0x50, 0x98, valid);
+        if (rc) return rc;
+        // GT24P128C2CSLI stores little-endian positions. Qualify the
+        // measured module only. Reject blanks, other lenses and bad reads.
+        if (le16(infinity) != 327 || le16(macro) != 766 || le16(reference) != 403 ||
+            (valid >> 8) != 1) return -84;
+        state.farCode = le16(infinity);
+        state.nearCode = le16(macro);
+        state.reference = le16(reference);
+        // Power-up already provided VIO, VAF and the 10 ms settling time.
+        // QTech imx890_jd5516w initSettings, verified against module 5b3ea9a0.
+        const uint8_t setup[][2] = {{2,1}, {2,0}, {2,2}, {6,0x40}, {7,8}, {8,1}};
+        for (const auto &pair : setup) {
+            rc = cci.writeLens(pair[0], pair[1], false);
+            if (rc) return rc;
+            IODelay(100);
+        }
+        return 0;
+    }
+
+    int set(HardwareCci &cci, uint16_t chip, uint16_t target) {
+        if (cci.mode != ASTON_CAM_MODE_IMX890 || chip != 0x0890) return -19;
+        if (state.error) return state.error;
+        if (!target) {
+            if (state.position) return 0;
+            state.error = prepare(cci);
+            if (state.error) return state.error;
+            target = state.reference;
+        } else {
+            if (!state.position || target < state.farCode || target > state.nearCode ||
+                target > state.position + ASTON_FOCUS_MAX_STEP ||
+                state.position > target + ASTON_FOCUS_MAX_STEP) return -22;
+            if (target == state.position) return 0;
+        }
+        int rc = cci.writeLens(3, target, true);
+        uint16_t readback = 0;
+        if (!rc) rc = cci.read16(0x0c, 3, readback, true);
+        if (!rc && readback != target) rc = -5;
+        if (rc) return state.error = rc;
+        state.position = target;
+        ++state.moves;
+        return 0;
+    }
+
+    void park(HardwareCci &cci, uint16_t chip) {
+        // Return toward the calibrated infinity point before removing VAF.
+        while (!state.error && state.position > state.farCode) {
+            const uint16_t step = state.position - state.farCode;
+            if (set(cci, chip, state.position - (step > 64 ? 64 : step))) break;
+            IOSleep(7);
+        }
+        state = {};
     }
 };
 
@@ -1309,6 +1400,7 @@ struct RuntimeEngine {
     IOLock *lock = nullptr;
     SensorPower power;
     HardwareCci cci;
+    WideFocus focus;
     CamssPipeline camss;
     OSSharedPtr<IOBufferMemoryDescriptor> bufs[2];
     uint8_t *bufVirt[2] = {nullptr, nullptr};
@@ -1664,6 +1756,7 @@ extern "C" int aston_camera_power_on(uint32_t mode, AstonCamStatus *out) {
     gEngine.lastGrabbedSeq = gEngine.latestNonZero = 0;
     gEngine.width = gEngine.height = gEngine.stride = gEngine.frameBytes = 0;
     if (gEngine.powered) {
+        gEngine.focus.park(gEngine.cci, gEngine.sensorId);
         (void)gEngine.power.stop();
         gEngine.powered = false;
     }
@@ -1740,6 +1833,21 @@ extern "C" int aston_camera_cci_read16(uint16_t reg, uint16_t *val_out) {
     const int rc = gEngine.cci.read16(routeFor(gEngine.mode).slave, reg, *val_out);
     IOLockUnlock(gEngine.lock);
     return rc;
+}
+
+extern "C" int aston_camera_focus(uint16_t target, AstonCamFocus *out) {
+    if (!out || !gEngine.lock) return -22;
+    IOLockLock(gEngine.lock);
+    if (!gEngine.powered || !gEngine.streaming || gEngine.stopRequested ||
+        gEngine.mode != ASTON_CAM_MODE_IMX890 || gEngine.sensorId != 0x0890) {
+        IOLockUnlock(gEngine.lock);
+        return -19;
+    }
+    const int rc = gEngine.focus.set(gEngine.cci, gEngine.sensorId, target);
+    *out = gEngine.focus.state;
+    out->error = rc;
+    IOLockUnlock(gEngine.lock);
+    return 0;
 }
 
 extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamStatus *out) {
@@ -1886,6 +1994,7 @@ extern "C" int aston_camera_stop_stream(AstonCamStatus *out) {
         gEngine.camss.stopVfe();
     }
     if (gEngine.powered) {
+        gEngine.focus.park(gEngine.cci, gEngine.sensorId);
         (void)gEngine.power.stop();
         gEngine.powered = false;
     }

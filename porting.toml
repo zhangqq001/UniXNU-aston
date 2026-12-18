@@ -537,7 +537,10 @@ inputs = ["PJE110 camera wiring from the live Android FDT, module configuration 
 configuration = ["aston-camera=1 enables the one-shot rear sensor identification probe. The probe runs eight seconds after the board startup routine and publishes its result and cleanup in IORegistry and the boot logs.", "The default policy permits com.apple.cameracaptured. The separate org.unixnu.camera job publishes three CMIO sources. Install each locally extracted mode via the loopback table endpoint."]
 procedure = ["Match the Android probe and streaming logs to the FDT, then use scripts/extract-aston-camera-mode.py with the installed module to export the power sequence and preview register table.", "Bring up one raw stream through CAMSS and check frame sizes, timestamps and DMA completion before connecting the iOS capture provider."]
 findings = [
-    "On f0b1b72 both previews followed motion. The user reported low detail and frame rate, a dark front view and a shutter crash. Camera raised NSInvalidArgumentException in beginMomentCaptureWithSettings because the requested processedFileType was absent from availablePhotoFileTypes. Separate logs show hvc1 encoder failures. Try the system VCPHEVC software factory in cameracaptured and record registration status. Still capture requires a device test.",
+    "On 674d83b the user reproduced Camera aborting in beginMomentCaptureWithSettings. USB syslog confirmed a processedFileType absent from availablePhotoFileTypes, even with HEVC software registration returning zero. The user then confirmed a successful photo in the compatibility test. HEIF remains unverified. The capture client and its file type checks are unchanged.",
+    "Android A confirmed the QTech module digest 5b3ea9a0 and CCI0 master 0 for actuator0 and eeprom0. Both IMX890 calibration copies gave little-endian macro, infinity and intermediate codes 766, 327 and 403 at offsets 0x92, 0x94 and 0x96. The module names the JD5516W at 7-bit address 0x0c with an 8-bit subaddress and 10-bit position.",
+    "For the matching module, verify the EEPROM calibration before enabling the lens. Measure central luma contrast in the existing NV12 preview, search in bounded steps and hold until detail falls or the scene changes. Stop moving on CCI or readback error. Focus errors are independent of frame delivery.",
+    "On f0b1b72 both previews followed motion. The user reported low detail and frame rate, a dark front view and a shutter crash. Camera raised NSInvalidArgumentException in beginMomentCaptureWithSettings because the requested processedFileType was absent from availablePhotoFileTypes. Separate logs show hvc1 encoder failures.",
     "Use one sample per 2x2 Bayer cell and deliver packed NV12 directly over the local camera socket. The CMIO timer targets 20 fps at 2048x1536, 1152x864 or 1632x1224. The digest-checked front mode starts at 256 lines in a 3008-line frame. Adjust only coarse integration on a matching 0x3109 sensor within 64 to 2960 lines and stop writes on error.",
     "On bdee09d CameraUI selected BackSuperWide and the provider streamed modes 1, 2 and 3. No BWPixelTransferNode.m:1788 assertion recurred. One failed main stream read reconnected. The final superwide session delivered 2500 frames with 2488 pool hits and zero forced reuses. The user reported intermittent visible freezes until a lens change.",
     "After CameraUI entered the background, the display monitor dropped to zero while the image queue and physical camera continued for more than four minutes. CMPhotoUnifiedJPEGEncoder and missing motion metadata errors persisted. A running image queue does not establish visible motion.",
@@ -593,8 +596,13 @@ findings = [
     "Integrated Xiaomi 13 (fuxi) camera Metal/sandbox fixes: XNU self-task mach_vm_* kobject grant (patches/xnu-12377/aston-camera-self-vm-grant.patch) for cameracaptured IOSurface/Metal mappings, AdrenoMetal Shared newBufferWithBytes memcpy (0003-shared-buffer-memcpy.patch) for FigMetalContext, and metal2vulkan 4-byte Root::Param alignment cap (0004-metal2vulkan-4b-buffer-alignment.patch + 0008-metal2vulkan-4b-alignment-patch.patch) for backboardd YUV preview composition.",
 ]
 completion = ["Read a sensor ID after a repeatable power cycle, receive repeatable raw frames, and show live preview through the iOS camera stack."]
-limits = ["The three sensors have delivered frames through CMIO. Continuous visible motion, color, background release and still capture require separate checks on the current image."]
-next_action = ["Compare the change counts, repeated generations and repair counts with visible motion before and after lens switches. Confirm native_owner clears on exit. Test visibility reporting on the target OS."]
+limits = ["Focus is center-weighted on the calibrated main module. There is no tap-to-focus or phase detection interface. Physical focus and repeated shutter tests are pending on the new image."]
+next_action = ["Compare native_focus_position, native_focus_score, native_focus_moves and native_focus_rc with a stationary subject at two distances. Test lens switching, repeated JPEG capture, pause, resume and release."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/sideload/AstonCameraFocus.h"
+result = "Synthetic tests cover gradient response, stationary scenes, focus steps, motion and changes of subject. The mock CCI test covers EEPROM byte order, initialization, position readback, shutdown and error latching."
 
 [[area.evidence]]
 kind = "source"
@@ -837,7 +845,7 @@ next_action = ["Read [data mount capacity], [data] and sheng-exit records after 
 [[area.evidence]]
 kind = "source"
 reference = "scripts/check-aston-camera-host.py"
-result = "The pin tests cover extended ownership present and absent, previously acquired pins, and complete restoration of reset, clock and CCI pins."
+result = "The pin tests cover extended ownership present and absent, previously acquired pins, and complete restoration of reset, clock and CCI pins. The focus tests exercise the new 16-byte result while keeping the 80-byte camera status unchanged."
 
 [[area.evidence]]
 kind = "source"

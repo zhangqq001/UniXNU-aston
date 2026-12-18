@@ -23,6 +23,7 @@
 #include "SideloadCore.h"
 #include "AstonCameraAbi.h"
 #include "AstonCameraPreview.h"
+#include "AstonCameraFocus.h"
 #include "AstonCameraPipe.h"
 #include "AstonCameraRecovery.h"
 
@@ -1021,6 +1022,31 @@ static int32_t gNativeGrabError;
 static AstonPreviewGains gPreviewGains;
 static unsigned gPreviewFrames, gFrontLines;
 static int32_t gFrontWriteError;
+static AstonCamFocus gWideLens;
+static AstonAutoFocus gWideAF;
+
+// Only the CMIO owner asks for focus, after a successful RAW10 grab.
+// The operation takes an absolute code, never a caller-supplied bus address.
+static void sl_cam_focus_locked(const uint8_t *y, unsigned w, unsigned h) {
+    if (gWideLens.error) return;
+    uint64_t target = 0;
+    if (gWideLens.position) {
+        AstonFocusMeasure m = aston_focus_measure(y, w, h);
+        target = aston_focus_update(&gWideAF, &gWideLens, &m);
+        if (!target) return;
+    }
+    AstonCamFocus reply = {0};
+    size_t length = sizeof(reply);
+    int32_t rc = sl_iokit()->callMethod(gCamConn, ASTON_CAM_SEL_FOCUS, &target, 1,
+                                        NULL, 0, NULL, NULL, &reply, &length);
+    if (rc || length != sizeof(reply) || reply.error || !reply.position ||
+        (target && reply.position != target)) {
+        gWideLens.error = rc ? rc : (reply.error ? reply.error : -5);
+        return;
+    }
+    gWideLens = reply;
+    if (!target) gWideAF.skip = 1;
+}
 
 static NSDictionary *sl_cam_start_locked(uint32_t camMode, BOOL resumingNativeStream) {
     if (gNativeOwner != resumingNativeStream || gCamMapAddr[0]) return @{@"ok": @NO, @"step": @"busy"};
@@ -1090,6 +1116,8 @@ static NSDictionary *sl_cam_start_locked(uint32_t camMode, BOOL resumingNativeSt
     gPreviewFrames = 0;
     gFrontLines = camMode == ASTON_CAM_MODE_S5K3P9 ? AstonFrontInitial : 0;
     gFrontWriteError = 0;
+    gWideLens = (AstonCamFocus){0};
+    gWideAF = (AstonAutoFocus){0};
     return @{@"ok": @YES, @"mode": modeStr, @"status": sl_cam_status_dict(&st)};
 }
 
@@ -1124,6 +1152,9 @@ static void sl_cam_preview_locked(const uint8_t *raw, const AstonCamStartReq *re
     // 0x0202 to 256. Only change coarse integration on that exact sensor.
     // Wait for exposure to settle and stop writing after a CCI error.
     ++gPreviewFrames;
+    if (req->mode == ASTON_CAM_MODE_IMX890 && sensorID == 0x0890 && gNativeOwner) {
+        sl_cam_focus_locked(dst, req->width / 2u, req->height / 2u);
+    }
     if (req->mode == ASTON_CAM_MODE_S5K3P9 && sensorID == 0x3109 &&
         (gPreviewFrames % 4u) == 2 && !gFrontWriteError) {
         unsigned next = aston_front_lines(gFrontLines, green);
@@ -1527,6 +1558,14 @@ static void sl_handle_client(int fd) {
                 @"tables": tables,
                 @"native_owner": @(gNativeOwner),
                 @"native_front_lines": @(gFrontLines),
+                @"native_focus_rc": @(gWideLens.error),
+                @"native_focus_position": @(gWideLens.position),
+                @"native_focus_moves": @(gWideLens.moves),
+                @"native_focus_phase": @(gWideAF.phase),
+                @"native_focus_scans": @(gWideAF.scans),
+                @"native_focus_score": @(gWideAF.previous.score),
+                @"native_focus_texture": @(gWideAF.previous.textured),
+                @"native_focus_locked": @(gWideAF.haveLock && gWideAF.phase == AstonFocusIdle),
                 @"native_exposure_rc": @(gFrontWriteError),
                 @"native_digital_q10": @(gPreviewGains.digital),
                 @"native_restarts": @(gNativeRestarts),

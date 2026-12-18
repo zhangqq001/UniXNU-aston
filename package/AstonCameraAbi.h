@@ -28,7 +28,18 @@ enum AstonCamSelector {
     ASTON_CAM_SEL_GRAB_FRAME = 5,
     ASTON_CAM_SEL_STOP_STREAM = 6,
     ASTON_CAM_SEL_REBOOT_REASON = 7,
+    ASTON_CAM_SEL_FOCUS = 8,
 };
+
+// Separate result so existing clients keep the 80-byte status ABI.
+// Zero requests initialization. Other inputs are calibrated lens codes.
+typedef struct {
+    int32_t error;
+    uint16_t farCode, nearCode, reference, position;
+    uint32_t moves;
+} AstonCamFocus;
+
+enum { ASTON_FOCUS_MAX_STEP = 96 };
 
 #define ASTON_REBOOT_MAGIC 0x46424F4F54ULL
 

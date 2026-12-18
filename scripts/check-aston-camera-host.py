@@ -26,8 +26,10 @@ code = r"""
 #include "AstonCameraGuard.h"
 #include "AstonCameraFrame.h"
 #include "AstonCameraPreview.h"
+#include "AstonCameraFocus.h"
 #include <unistd.h>
 static_assert(sizeof(AstonCamStatus) == 80, "status ABI");
+static_assert(sizeof(AstonCamFocus) == 16, "focus ABI");
 static void IODelay(unsigned) {}
 static void IOSleep(unsigned) {}
 """ + section("constexpr uint64_t kTlmm", "struct Mmio {") + r"""
@@ -37,6 +39,9 @@ struct Mmio {
     uint32_t reg[2048] = {};
     uint32_t done = 1, resetAck = 1u << 24;
     std::vector<uint32_t> queue, executed;
+    std::vector<uint32_t> lensWrites;
+    unsigned lensCode = 0, lensFault = 0, transactions = 0;
+    bool simulateLens = false;
     bool open(uint64_t address, uint32_t len) {
         assert((address == 0xac15000 || address == 0xac16000 || address >= kTlmm) && len == 4096);
         if (!mapped) mapped = address;
@@ -61,6 +66,32 @@ struct Mmio {
             executed = queue;
             queue.clear();
             reg[0xc0c/4] = done;
+            if (simulateLens) {
+                ++transactions;
+                assert(value == 1 && executed[1] == 6);
+                uint32_t cmd = executed[2];
+                if (executed[0] == 0x30501) {
+                    assert(executed.size() == 5 && (cmd & 0xffffu) == 0x002b && executed[3] == 0x2a);
+                    unsigned addr = cmd >> 16;
+                    assert(addr == 0x92 || addr == 0x94 || addr == 0x96 || addr == 0x98);
+                    unsigned word = addr == 0x92 ? 766 : addr == 0x94 ? 327 : addr == 0x96 ? 403 : 1;
+                    reg[0x11c/4] = 1;
+                    reg[0x118/4] = ((lensFault == 1 ? 0 : word) << 8) | 0x50;
+                    reg[0xc0c/4] = 1;
+                } else {
+                    assert(executed[0] == 0x300c1);
+                    if (cmd == 0x31b) {
+                        assert(executed[3] == 0x2a && executed[4] == 7);
+                        reg[0x118/4] = ((lensFault == 3 ? 0 : lensCode) << 8) | 0x0c;
+                        reg[0xc0c/4] = 1;
+                    } else {
+                        assert(executed[3] == 7 && executed[4] == 0x108);
+                        lensWrites.push_back(cmd);
+                        if ((cmd & 0xffffu) == 0x339) lensCode = cmd >> 16;
+                        reg[0xc0c/4] = lensFault == 2 ? 1u << 1 : 1u << 4;
+                    }
+                }
+            }
             break;
         }
     }
@@ -307,7 +338,102 @@ static void testFrontExposure() {
     }
     assert(aston_front_lines(bright, 1023) == bright && bright >= kMin);
 }
+static void testLens() {
+    HardwareCci c;
+    c.io.simulateLens = true;
+    c.io.mapped = 0xac15000;
+    WideFocus focus;
+    constexpr uint16_t chip = 0x0890;
+    assert(focus.set(c,0x355,0) == -19);
+    c.mode = ASTON_CAM_MODE_S5K3P9;
+    assert(focus.set(c,chip,0) == -19 && c.writeLens(3,400,true) == -19);
+    c.mode = ASTON_CAM_MODE_IMX890;
+    assert(focus.set(c,chip,300) == -22 && !c.io.transactions);
+    assert(c.writeLens(3,1024,true) == -22 && c.writeLens(4,1,false) == -22);
+    assert(focus.set(c,chip,0) == 0 && focus.state.position == 403);
+    assert((c.io.lensWrites == std::vector<uint32_t>{
+        0x10229,0x229,0x20229,0x400629,0x80729,0x10829,0x93010339}));
+    assert(focus.set(c,chip,0) == 0 && focus.state.moves == 1);
+    assert(focus.set(c,chip,326) == -22 && focus.set(c,chip,767) == -22);
+    assert(focus.set(c,chip,500) == -22 && focus.set(c,chip,499) == 0);
+    assert(focus.set(c,chip,499) == 0 && focus.state.moves == 2);
+    for (auto v : {590,660,730,766}) assert(focus.set(c,chip,v) == 0);
+    focus.park(c,chip);
+    assert(!focus.state.position && c.io.lensWrites.back() == 0x47010339);
+    for (unsigned fail : {1,2,3}) {
+        c.io.lensFault = fail;
+        c.io.lensWrites.clear();
+        assert(focus.set(c,chip,0) == (fail == 1 ? -84 : fail == 2 ? -6 : -5));
+        assert(c.io.lensWrites.size() == (fail == 1 ? 0u : fail == 2 ? 1u : 7u));
+        unsigned count = c.io.transactions;
+        assert(focus.set(c,chip,0) < 0 && focus.set(c,chip,403) < 0);
+        focus.park(c,chip);
+        assert(c.io.transactions == count && !focus.state.error);
+    }
+}
+
+static void testFocus() {
+    constexpr unsigned w = 512, h = 384;
+    std::vector<uint8_t> y(w*h, 100);
+    assert(!aston_focus_measure(nullptr,w,h).textured);
+    assert(!aston_focus_measure(y.data(),w,h).textured);
+    for (unsigned i=0; i<w*h; ++i) y[i] = ((i%w + i/w*3) % 29 < 15) ? 210 : 36;
+    auto sharp = aston_focus_measure(y.data(),w,h);
+    assert(sharp.textured && sharp.score > 0);
+    for (unsigned i=0; i<6; ++i) {
+        auto copy = y;
+        for (unsigned j=w; j<w*(h-1); ++j)
+            y[j] = (2u*copy[j]+copy[j-w]+copy[j+w]+copy[j-1]+copy[j+1])/6;
+    }
+    auto soft = aston_focus_measure(y.data(),w,h);
+    assert(soft.textured && soft.score < sharp.score);
+    AstonAutoFocus af{};
+    AstonCamFocus lens{0,327,766,403,403,1};
+    AstonFocusMeasure m{};
+    auto frame = [&](unsigned peak, unsigned scene) {
+        unsigned d = aston_focus_diff(lens.position,peak);
+        for (auto &v : m.tiles) v = scene;
+        m.score = 20000000u/(2500+d*d);
+        unsigned target = aston_focus_update(&af,&lens,&m);
+        if (target) {
+            assert(target >= 327 && target <= 766);
+            assert(aston_focus_diff(target,lens.position) <= ASTON_FOCUS_MAX_STEP);
+            lens.position = target;
+            ++lens.moves;
+        }
+    };
+    for (int i=0; i<90; ++i) frame(650,100);
+    assert(!af.scans && lens.moves == 1);
+    m.textured = 1;
+    for (int i=0; i<90; ++i) frame(650,(i%2) ? 100 : 120);
+    assert(!af.scans && lens.moves == 1);
+    unsigned scene = 100;
+    for (unsigned peak : {650,327,766,470,370,576}) {
+        unsigned scans = af.scans;
+        for (int i=0; i<100; ++i) frame(peak,scene);
+        assert(af.scans == scans+1 && af.haveLock && af.phase == AstonFocusIdle);
+        assert(aston_focus_diff(peak,lens.position) <= 17);
+        unsigned moves = lens.moves;
+        for (int i=0; i<300; ++i) frame(peak,scene);
+        assert(lens.moves == moves && af.scans == scans+1);
+        scene = 240-scene;
+    }
+    unsigned scans = af.scans;
+    for (int i=0; i<100; ++i) frame(330,240-scene);
+    assert(af.scans == scans+1 && aston_focus_diff(lens.position,330) <= 17);
+    const unsigned origin = lens.position;
+    for (int i=0; i<8; ++i) frame(750,35);
+    assert(af.phase != AstonFocusIdle);
+    for (int i=0; i<50; ++i) frame(750,(i%2) ? 50 : 180);
+    assert(af.phase == AstonFocusIdle && lens.position == origin);
+    lens.error = -6;
+    unsigned moves = lens.moves;
+    for (int i=0; i<100; ++i) frame(750,30);
+    assert(lens.moves == moves);
+}
 int main() {
+    testLens();
+    testFocus();
     testColor();
     testStreamGuard();
     testFrameHistory();
@@ -454,4 +580,4 @@ with tempfile.TemporaryDirectory(prefix="aston-camera-") as td:
                     "-Werror", "-Wno-unused-const-variable", "-I", ROOT / "package", "-I", ROOT / "scripts/sideload",
                     "-x", "c++", "-", "-o", exe], input=code, text=True, check=True)
     subprocess.run([exe], check=True)
-print("Aston CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 to NV12 conversion, front exposure, preview changes, stream guards, DMA reuse, 12 buffer failures and status ABI OK")
+print("Aston JD5516W calibration, bounded focus, CCI0/1, IMX890/S5K3P9/IMX355, D-PHY, TPG1031, RAW10 to NV12 conversion, front exposure, preview changes, stream guards, DMA reuse, 12 buffer failures and status ABI OK")

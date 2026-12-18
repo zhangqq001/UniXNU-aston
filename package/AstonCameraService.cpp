@@ -17,6 +17,7 @@ extern "C" int aston_camera_cci_read16(uint16_t reg, uint16_t *val_out);
 extern "C" int aston_camera_start_stream(const AstonCamStartReq *req, AstonCamStatus *out);
 extern "C" int aston_camera_grab_frame(uint32_t timeout_ms, AstonCamFrameInfo *out);
 extern "C" int aston_camera_stop_stream(AstonCamStatus *out);
+extern "C" int aston_camera_focus(uint16_t target, AstonCamFocus *out);
 extern "C" int aston_reboot_reason_ctl(uint32_t action, uint64_t *out_info);
 
 extern "C" { volatile int32_t aston_camera_service_state = 0; }
@@ -126,6 +127,15 @@ public:
                 return kIOReturnBadArgument;
             const int rc = aston_camera_stop_stream(static_cast<AstonCamStatus *>(args->structureOutput));
             return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        case ASTON_CAM_SEL_FOCUS: {
+            if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarInput[0] > 1023u ||
+                args->structureInputSize || !args->structureOutput ||
+                args->structureOutputSize != sizeof(AstonCamFocus))
+                return kIOReturnBadArgument;
+            const int rc = aston_camera_focus(static_cast<uint16_t>(args->scalarInput[0]),
+                static_cast<AstonCamFocus *>(args->structureOutput));
+            return rc == 0 ? kIOReturnSuccess : kIOReturnNotReady;
         }
         case ASTON_CAM_SEL_REBOOT_REASON: {
             if (args->scalarInputCount != 2 || args->scalarOutputCount != 2 || !args->scalarOutput)
