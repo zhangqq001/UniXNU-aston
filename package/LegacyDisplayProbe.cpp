@@ -13,6 +13,7 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
+#include "AstonGpuPolicy.h"
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -197,8 +198,16 @@ void native_legacy_frame_colors_observed(const uint32_t *colors,const uint64_t *
 // and retired. Times are microseconds since boot; the last 64 are kept.
 struct SwapEvent {uint64_t submitted,offered,done;uint32_t number;};
 static SwapEvent swapEvents[64];static uint32_t swapEventCount;
+uint32_t aston_present_counts[5];
+static uint64_t astonLastPresentUs;
 extern "C" void native_legacy_swap_stage(unsigned stage) {
     const uint64_t now=probeNowUs();
+    if (stage == 2) {
+        uint64_t last = __atomic_exchange_n(&astonLastPresentUs,now,__ATOMIC_RELAXED);
+        if (last && now > last)
+            __atomic_fetch_add(&aston_present_counts[1+aston_frame_bucket(now-last)],1u,__ATOMIC_RELAXED);
+        __atomic_fetch_add(&aston_present_counts[0],1u,__ATOMIC_RELAXED);
+    }
     uint32_t total=swapEventCount;
     if(stage==0) {
         SwapEvent &e=swapEvents[total%64];e={now,0,0,total+1};swapEventCount=total+1;return;

@@ -1,0 +1,22 @@
+--- a/docs/drivers/gop-framebuffer.md
++++ b/docs/drivers/gop-framebuffer.md
+@@ -14,6 +14,8 @@
+ 
+ Direct display fixes each swap's target at its first successful GPU fence query. Busy or unavailable queries retry after 200 microseconds. A 250-millisecond wait records a slow frame and continues waiting. The previous frame remains displayed until completion or swap cancellation; cancellation clears the retry timer and target.
+ 
++The main display publishes a fixed 60 Hz interval when the board selects both `vsync=60` and `vsync-fixed=1`. This sets the minimum and maximum refresh intervals before clients attach. It does not reprogram the panel.
++
+ ## Integration
+ 
+ The catalog records implementation scope, hardware and OS requirements, board dependencies, revision, build stage, outputs, and runtime identifiers. The selected profile orders build commands by dependency.
+--- a/docs/zh/drivers/gop-framebuffer.md
++++ b/docs/zh/drivers/gop-framebuffer.md
+@@ -14,6 +14,8 @@
+ 
+ 直接显示路径在首次成功查询 GPU fence 时固定该次交换的等待目标。锁忙或查询不可用时，间隔 200 微秒重试。等待达到 250 毫秒时记录慢帧并继续等待。目标完成或交换取消前，屏幕保留上一帧；取消交换会清理重试定时器和等待目标。
+ 
++同时选择 `vsync=60` 和 `vsync-fixed=1` 时，主显示器会在客户端连接前将最短和最长刷新间隔都设为 1/60 秒。该设置不会更改面板硬件模式。
++
+ ## 集成
+ 
+ 组件目录记录实现范围、硬件与 OS 要求、板级依赖、源码版本、构建阶段、输出和运行时标识符。所选配置按依赖顺序运行构建命令。

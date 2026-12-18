@@ -45,6 +45,7 @@
 #include <kern/thread.h>
 #include <mach/mach_time.h>
 #include "CpuFreqPolicy.h"
+#include "AstonGpuPolicy.h"
 
 extern "C" {
 char native_cpufreq_row[120];
@@ -239,7 +240,8 @@ void governorThread(void *, wait_result_t) {
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
-    uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+    AstonFrameWindow submits;
+    submits.previous = aston_gpu_submits(native_adreno_method_stats);
     uint64_t winNs = 0, khzNs[3] = {}, busyNs[3] = {};
     uint32_t changes[3] = {};
     for (;;) {
@@ -253,10 +255,7 @@ void governorThread(void *, wait_result_t) {
             boostEnd = t + boostAbs;
         }
         if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0];
-            recent = ((recent << 1) | (now != submits)) & 15;
-            submits = now;
-            if (__builtin_popcount(recent) >= 2) {
+            if (submits.sample(aston_gpu_submits(native_adreno_method_stats))) {
                 if (t >= frameEnd) native_cpufreq_frame[0] = native_cpufreq_frame[0] + 1;
                 frameEnd = t + frameAbs;
             }

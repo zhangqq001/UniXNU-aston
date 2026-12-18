@@ -25,6 +25,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
+extern "C" void aston_gpu_touch_down(void) __attribute__((weak_import));
 extern "C" {
 #include "GeniSpi.h"
 #include "S3910.h"
@@ -319,6 +320,7 @@ void publish(const struct s3910_frame &frame) {
         ++count;
     }
     trackStrokes(count, ids, xs, ys);
+    if (count && !native_touch_contacts && aston_gpu_touch_down) aston_gpu_touch_down();
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;

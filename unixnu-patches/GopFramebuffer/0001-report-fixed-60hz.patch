@@ -1,0 +1,38 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1487,9 +1487,11 @@
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+         // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+-        unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        // 1/60 s heartbeat (int-210: refresh=0). Also publish the fixed
++        // 60 Hz mode so a client cannot select the generic 24 Hz interval.
++        unsigned hz=native_legacy_refresh_hz(),locked=0;
++        PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        if(primary && hz<=240 && (hz>60 || (hz==60 && locked==1)))native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -1501,8 +1503,8 @@
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++        if(hz<60 || hz>240 || (hz==60 && locked!=1))return true;
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ UEFI GOP framebuffer and MobileFramebuffer integration.
+ 
+-CPU and GPU scanout are supported. With `vsync=<Hz>`, a work-loop timer sends the MobileFramebuffer vsync message to the compositor.
++CPU and GPU scanout are supported. With `vsync=<Hz>`, a work-loop timer sends the MobileFramebuffer vsync message to the compositor. At 60 Hz, `vsync-fixed=1` also publishes equal minimum and maximum frame intervals before clients attach.
+ 
+ Swaps carry one full-screen surface: 8-bit BGRA, plain or in the one-plane compressed spelling, or half-float RGBA. With `dpu-scanout=2` the display pipes fetch an 8-bit surface themselves. A half-float surface cannot be fetched: the GPU client converts it into the scanout memory (`fb-gpu=1`), or the CPU does when no client takes it. `fb-half=2` reads half-float values as already encoded. A render server that takes the device for a virtual machine presents half float. `native_legacy_formats` counts the swaps of each format, the swaps refused for their format and the frames on each path.
+ 

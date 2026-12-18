@@ -49,6 +49,8 @@
 // about ten seconds after the desktop is up so the page already exists if a read faults. Nothing here is validated on the device
 // until a boot has shown it.
 #include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
+#include "AstonGpuPolicy.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -144,6 +146,23 @@ extern "C" const uint64_t native_adreno_firmware_image_size __attribute__((weak)
 extern "C" ShengGmuDbStatus ShengGmuCommandDbInputs(const uint8_t *, size_t, uint32_t, ShengGmuVoteInputs *) __attribute__((weak));
 extern "C" AdrenoHfiStartupStatus ShengGmuBuildStartup(const ShengGmuVoteInputs *, AdrenoHfiStartupConfig *) __attribute__((weak));
 extern "C" unsigned ShengGmuPerfVote(unsigned, unsigned *) __attribute__((weak));
+extern "C" uint32_t aston_present_counts[5];
+extern "C" volatile uint32_t native_legacy_swap_accepted_count;
+extern "C" volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+
+// One reader for the life of this kernel. Only the first contact wakes it.
+// No GPU register access, waiting for a mutex or HFI work on the touch path.
+static IOLock *astonGpuGate;
+static uint32_t astonTouchStarts;
+extern "C" void aston_gpu_touch_down(void) {
+    IOLock *lock = __atomic_load_n(&astonGpuGate, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    __atomic_fetch_add(&astonTouchStarts, 1u, __ATOMIC_RELEASE);
+    if (IOLockTryLock(lock)) {
+        IOLockWakeup(lock, &astonTouchStarts, true);
+        IOLockUnlock(lock);
+    }
+}
 
 extern "C" {
 extern char boot_progress_ext[8][48];
@@ -1818,7 +1837,7 @@ extern "C" {
 volatile uint32_t native_gpu_dcvs[15];
 // Every level change, the newest 256: [0] time (us since boot), [1] from << 56 | to << 48 | reason << 40 | window busy % << 32 | the MHz the window
 // would have needed (32 bits). Reasons: 1 busy over 85 % or 50 ms without a break, 2 more frequency needed, 3 one step down, 4 idle for 80 ms,
-// 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed.
+// 5 touch boost, 6 wake boost, 7 raised to the floor, 8 the vote failed, 9 scrolling.
 volatile uint64_t native_gpu_dcvs_log[256][2];
 volatile uint32_t native_gpu_dcvs_log_count;
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -1890,7 +1909,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), (sel & ~0xffu) | 1u << 5);
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
-    unsigned cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : kGpuTop;
+    unsigned cur = native_gpu_perf_vote[0];
+    if (!cur || cur > kGpuTop) cur = kGpuTop;
     native_gpu_dcvs[0] = 1; native_gpu_dcvs[1] = cur;
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
@@ -1898,20 +1918,44 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
     nanoseconds_to_absolutetime((uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", 500) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
+    const bool interactive = boostAbs && bootArg("aston-interactive",1);
+    IOLock *gate = interactive ? IOLockAlloc() : nullptr;
+    uint32_t starts = __atomic_load_n(&astonTouchStarts, __ATOMIC_ACQUIRE);
+    if (gate) __atomic_store_n(&astonGpuGate,gate,__ATOMIC_RELEASE);
+    uint64_t scrollAbs = 0, gapAbs = 0;
+    nanoseconds_to_absolutetime(interactive ? 2400000000ull : 0, &scrollAbs);
+    nanoseconds_to_absolutetime(80000000ull, &gapAbs);
+    AstonScrollBoost scroll;
+    scroll.frames.previous = native_legacy_swap_accepted_count;
+    IOService *statsService = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+    uint64_t sampleNs = 0, sampleBusy = 0, sampleMHz = 0;
+    uint32_t sampleNo = 0, scrollTicks = 0, lastSwaps = 0;
+    bool wasActive = true;
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     bool idle = false;
     const bool tracePerf=bootArg("sheng-gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
-        IOSleep(16);
+        if (gate) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(16,kMillisecondScale,&deadline);
+            IOLockLock(gate);
+            if (__atomic_load_n(&astonTouchStarts,__ATOMIC_ACQUIRE) == starts)
+                (void)IOLockSleepDeadline(gate,&astonTouchStarts,deadline,THREAD_UNINT);
+            IOLockUnlock(gate);
+        } else IOSleep(16);
+        const uint32_t downCount = __atomic_load_n(&astonTouchStarts,__ATOMIC_ACQUIRE);
+        const bool fingerDown = starts != downCount;
+        starts = downCount;
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
-        uint64_t busyNs = (busy - lastBusy) * 625 / 12;   // 52.083 ns per XO tick
+        uint64_t busyNs = busy >= lastBusy ? (busy - lastBusy) * 625 / 12 : 0;
         if (busyNs > ns) busyNs = ns;
         lastBusy = busy; lastT = t;
         if (!ns) continue;
         winBusy += busyNs; winNs += ns; atLevel[cur] += ns;
+        sampleNs += ns; sampleBusy += busyNs; sampleMHz += ns * kGpuMHz[cur];
         // Work in this window: 1 % of it busy or more, or jobs in the ring. A window with a trace of busy time and no job (every
         // idle window has one: ~1 us each) is rest, or the GPU never rests, the wake boost never fires and DCVS thrashes.
         const bool active = busyNs * 100 >= ns || gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR);
@@ -1940,8 +1984,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         if (active && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
+        const uint32_t reports = &native_hid_input_events ? native_hid_input_events[6] : 0;
+        const bool touched = boostAbs && (fingerDown || reports != touches);
+        const uint32_t swaps = native_legacy_swap_accepted_count;
+        const bool scrolling = scroll.sample(t, swaps, touched, scrollAbs, gapAbs);
+        if (touched) {
+            touches = reports;
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }
@@ -1949,6 +1997,12 @@ void gpuDcvsThread(void *, wait_result_t) {
         else if (t < wakeEnd) {
             const unsigned wake = gpuLevelFor(kGpuMHz[cur] * 2 > 578 ? kGpuMHz[cur] * 2 : 578);
             if (want < wake) {want = wake;reason = 6;}
+        }
+        if (scrolling && t >= touchEnd) {
+            // Keep the copy and compositor responsive through inertial
+            // scrolling. The existing governor can still request more.
+            ++scrollTicks;
+            if (want < 6) {want = 6;reason = 9;}
         }
         if (want < floor) {want = floor;reason = 7;}
         if (want != cur) {
@@ -1964,6 +2018,31 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (voted) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}
             else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             down = 0;
+        }
+        // One compact, read-only sample per active second plus a final
+        // idle sample. No app names, surface addresses or frame contents.
+        if (statsService && sampleNs >= 1000000000ull) {
+            const bool drawing = swaps != lastSwaps;
+            ++sampleNo;
+            if (drawing || wasActive) {
+                const volatile uint32_t (*methods)[4] = native_adreno_method_stats;
+                uint32_t words[] = {
+                    1, sampleNo, static_cast<uint32_t>(sampleNs/1000),
+                    static_cast<uint32_t>(sampleBusy*1000/sampleNs), static_cast<uint32_t>(sampleMHz/sampleNs),
+                    kGpuMHz[cur], native_gpu_dcvs[3], starts, scrollTicks, swaps,
+                    __atomic_load_n(&aston_present_counts[0],__ATOMIC_RELAXED),
+                    __atomic_load_n(&aston_present_counts[1],__ATOMIC_RELAXED),
+                    __atomic_load_n(&aston_present_counts[2],__ATOMIC_RELAXED),
+                    __atomic_load_n(&aston_present_counts[3],__ATOMIC_RELAXED),
+                    __atomic_load_n(&aston_present_counts[4],__ATOMIC_RELAXED),
+                    methods ? methods[5][0] : 0u, methods ? methods[19][0] : 0u,
+                    methods ? methods[6][0] : 0u, methods ? methods[6][3] : 0u,
+                    static_cast<uint32_t>(interactive)
+                };
+                statsService->setProperty("AstonFrameStats",words,sizeof(words));
+            }
+            lastSwaps = swaps; wasActive = drawing;
+            sampleNs = sampleBusy = sampleMHz = 0;
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);
