@@ -13,6 +13,13 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      build_host:
+        description: "macOS 26 build host. The device target stays arm64e."
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+        default: macos-26
       init_data:
         description: "Create a NEW installation seed if no saved seed exists"
         type: boolean
@@ -39,7 +46,7 @@ env:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.build_host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 360
     env:
       # The Xcode the 24A446 kernel was first built with here (run 42460091603, the image default), and the line UniXNU's own macOS
@@ -79,7 +86,7 @@ jobs:
             ~/.cargo/git/db
             ~/Library/Caches/pip
             ~/Library/Caches/Homebrew
-          key: aston-tools-macos26-rust1.98-v1
+          key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}tools-macos26-rust1.98-v1
       - name: tools
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,28 +98,35 @@ jobs:
             echo "::warning::brew install failed (attempt $attempt)"; sleep 45
           done
           if ! command -v ipsw >/dev/null; then
-            dir="$RUNNER_TEMP/ipsw"; archive=ipsw_3.1.743_macOS_arm64_extras.tar.gz
+            dir="$RUNNER_TEMP/ipsw"
+            case "$(uname -m)" in
+              arm64)  checksum=c7da3f9fba1901a608e81d06269f4050f60a5b55ebf7418535336bb9c8810eba ;;
+              x86_64) checksum=6cdc9417e2cacd60232f7b7ce6d4b6866668ca844735543239e5e68729e6a58d ;;
+              *) exit 1 ;;
+            esac
+            archive=ipsw_3.1.743_macOS_$(uname -m)_extras.tar.gz
             gh release download v3.1.743 -R blacktop/ipsw -p "$archive" -D "$dir"
-            echo "c7da3f9fba1901a608e81d06269f4050f60a5b55ebf7418535336bb9c8810eba  $dir/$archive" | shasum -a 256 -c -
+            echo "$checksum  $dir/$archive" | shasum -a 256 -c -
             tar -xzf "$dir/$archive" -C "$dir"
             echo "$dir" >> "$GITHUB_PATH"; export PATH="$dir:$PATH"
           fi
+          prefix=$(brew --prefix)
           {
             echo "$HOME/.cargo/bin"
-            echo "/opt/homebrew/opt/llvm/bin"
-            echo "/opt/homebrew/opt/lld/bin"
-            echo "/opt/homebrew/opt/bison/bin"
+            echo "$prefix/opt/llvm/bin"
+            echo "$prefix/opt/lld/bin"
+            echo "$prefix/opt/bison/bin"
           } >> "$GITHUB_PATH"
           # The Metal runtime build (Mesa Turnip and the translator) needs this Rust toolchain (the reference board's workflow).
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           # Fail fast, naming the tool, before the long build.
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$prefix/opt/llvm/bin:$prefix/opt/lld/bin:$prefix/opt/bison/bin:$PATH"
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy mtype ipsw; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+            [ -f "$prefix/opt/llvm/bin/$t" ] || [ -f "$prefix/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
           done
           [ -f Mu-Silicium/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/Font.h ] || { echo "missing Font.h"; ok=0; }
           [ "$ok" = 1 ]
@@ -232,9 +246,9 @@ jobs:
             ${{ env.WORK }}/tree/build/mesa-tu-ios27.cross
             ${{ env.WORK }}/tree/build/m2v-target
             ${{ env.WORK }}/tree/build/adreno-metal-bridge
-          key: aston-ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
+          key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
           restore-keys: |
-            aston-ios27-gpu-v2-
+            aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-gpu-v2-
       - name: XNU reference and feeds cache
         id: xnu-ref-cache
         uses: actions/cache/restore@v4
@@ -246,9 +260,9 @@ jobs:
             ${{ env.WORK }}/tree/build/libpthread-kernel
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.json
-          key: aston-ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
+          key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
           restore-keys: |
-            aston-ios27-xnu-ref-v2-
+            aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-xnu-ref-v2-
       - name: kernel and payload
         working-directory: UniXNU
         env:
@@ -332,7 +346,7 @@ jobs:
             ${{ env.WORK }}/tree/build/libpthread-kernel
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf
             ${{ env.WORK }}/tree/build/xnu/fileset-reference/mach.release.bcm2837.unstripped.json
-          key: aston-ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
+          key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-xnu-ref-v2-${{ hashFiles('UniXNU/patches/xnu-12377/**', 'UniXNU-aston/patches/xnu-12377/**', 'UniXNU-aston/unixnu-patches/0001-ios-27.0.1-24A446-iphone17-2.patch', 'UniXNU/scripts/build-fileset-release-reference.py', 'UniXNU/scripts/build-xnu-4k-baseline.sh') }}
       - name: save GPU userspace cache
         uses: actions/cache/save@v4
         if: always() && steps.gpu-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/tree/build/mesa-tu-ios27/src/freedreno/vulkan/libvulkan_freedreno.dylib') != '' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/tree/build/adreno-metal-bridge/ios27/libadreno_metal_bridge.a') != ''
@@ -344,7 +358,7 @@ jobs:
             ${{ env.WORK }}/tree/build/mesa-tu-ios27.cross
             ${{ env.WORK }}/tree/build/m2v-target
             ${{ env.WORK }}/tree/build/adreno-metal-bridge
-          key: aston-ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
+          key: aston-${{ runner.arch == 'X64' && 'intel-' || '' }}ios27-gpu-v2-${{ hashFiles('UniXNU/scripts/data/adreno-compiler-inputs.json', 'UniXNU/scripts/data/gpu-metal-vulkan-inputs.json', 'UniXNU/scripts/build-turnip-darwin.py', 'UniXNU/scripts/build-adreno-metal-bridge.py', 'UniXNU/drivers/AdrenoMetal/**', 'UniXNU-aston/scripts/fix-upstream-mesa-patch.py', 'UniXNU-aston/unixnu-patches/AdrenoMetal/**') }}
       - name: installation seed backup
         if: always() && inputs.artifact_cert == '' && hashFiles('UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27/runtime/data.dbr') != ''
         uses: actions/upload-artifact@v4
