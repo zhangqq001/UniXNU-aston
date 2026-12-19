@@ -536,7 +536,7 @@ bool start() {
     if (rc) {note("fw: ", path); fail(StFirmware, rc); return false;}
     // UFS is ready. Use its single-threaded FAT reader before the first ADSP power or interrupt operation.
     unsigned x70 = 0;
-    if (PE_parse_boot_argn("aston-x70", &x70, sizeof x70) && x70 == 1) aston_x70_probe(&gSmem);
+    if (PE_parse_boot_argn("ax70", &x70, sizeof x70) && x70 == 1) aston_x70_probe(&gSmem);
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
     stage(StFirmware);
     if (native_adsp_stats[3] > 0) {fail(StFirmware, -114); release(dtb); release(adsp); return false;}  // running already: left alone
