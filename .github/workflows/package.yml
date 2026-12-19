@@ -385,7 +385,7 @@ jobs:
           menu = tomllib.loads(subprocess.check_output(["mtype", "-i", img, "::/EFI/UniXNU/unixnu.toml"]).decode())
           entries = {e["id"]:e for e in menu["entry"]}
           args = entries["xnu"]["args"].split()
-          if not {"sheng-wifi=5", "aston-camera=1", "aston-x70=1", "sheng-adsp=2"}.issubset(args):
+          if not {"sheng-wifi=5", "aston-camera=1", "ax70=1", "sheng-adsp=2"}.issubset(args):
               raise SystemExit("Disabled Wi-Fi, camera or X70 survey")
           if entries["xnu-noids"]["args"].split() != args + ["aston-ids=0"]:
               raise SystemExit("Unexpected compatibility profile")
