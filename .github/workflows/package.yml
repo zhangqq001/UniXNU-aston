@@ -13,6 +13,10 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      local_check:
+        description: "Run only the standalone local storage check on an iOS simulator"
+        type: boolean
+        default: false
       build_host:
         description: "macOS 26 build host. The device target stays arm64e."
         type: choice
@@ -45,7 +49,20 @@ env:
   WORK: UniXNU/out/aston/ios-27.0.1-24A446/aston_ios27
 
 jobs:
+  local-check:
+    if: ${{ inputs.local_check == true }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/probe-local-storage
+      - name: Check app-owned storage in an iOS simulator
+        run: python3 -u scripts/probe-local-storage/check.py
+
   package:
+    if: ${{ inputs.local_check != true }}
     runs-on: ${{ inputs.build_host == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 360
     env:

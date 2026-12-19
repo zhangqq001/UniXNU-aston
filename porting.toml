@@ -22,6 +22,11 @@ next_action = ["Build on the pinned macOS runner with the preserved Data seed. V
 [[area.evidence]]
 kind = "source"
 reference = ".github/workflows/package.yml"
+result = "The optional local_check mode selects a standalone simulator job. Its checkout contains the app sources. The package job remains the default and is skipped during local_check."
+
+[[area.evidence]]
+kind = "source"
+reference = ".github/workflows/package.yml"
 result = "The camera host check runs before the kernel build. An optional base64 DER recipient certificate selects CMS encryption for the compressed images and suppresses the separate installation seed artifact. Seed restoration uses the existing workflow cache."
 
 [[area.evidence]]
@@ -178,6 +183,11 @@ findings = ["The 5e36021 update wrote sixty changed MiB of a 176 MiB payload and
 completion = ["The first APFS probe reads the persisted checkpoint, Data reports nonzero capacity, Files opens and can save a file, and the same file survives reboot without persistence errors."]
 limits = ["Native fixtures use API stand-ins. They do not mount APFS or establish that existing on-device Data is undamaged. The reported storage symptoms are not yet confirmed resolved."]
 next_action = ["Find how the APFS kext turns clone mapping on for a volume (feature bit, role, Enhanced APFS at mount or format) before choosing between a new Data seed with that feature and role Data, and e-apfs with its mount-time fixups."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/probe-local-storage/LocalCheck.swift"
+result = "The marker uses app-local Keychain storage with synchronization off. Readback and deletion are restricted to a unique item created in the same trial. This test does not access UFS directly or measure persistence across boots."
 
 [[area.evidence]]
 kind = "source"
@@ -860,6 +870,11 @@ findings = ["The display power test on Intel Macs cross-compiles the five origin
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["A Data mount capacity row is a boot-time snapshot, not live free-space accounting. No new device log is available."]
 next_action = ["Read [data mount capacity], [data] and sheng-exit records after testing the new image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/probe-local-storage/check.py"
+result = "Run python3 scripts/probe-local-storage/check.py on a Mac with Xcode. The app checks device owner policy availability and app-owned temporary storage with default and fresh contexts. The disposable simulator provides a control. Device behavior and account sign-in require separate verification."
 
 [[area.evidence]]
 kind = "source"
