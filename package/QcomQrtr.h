@@ -23,6 +23,7 @@ enum {
 };
 
 typedef struct QcomQrtr QcomQrtr;
+typedef struct {uint32_t service, instance, node, port;} QcomQrtrServer;
 /* One packet of length bytes (header included); returns 0 when queued. */
 typedef int (*QcomQrtrSend)(void *context, const uint8_t *packet, uint32_t length);
 /* A data packet for one of our ports from node:port. */
@@ -34,15 +35,21 @@ struct QcomQrtr {
     uint8_t hello_sent, hello_received;
     QcomQrtrSend send;
     void *send_context;
-    struct {uint32_t service, instance, port; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
+    struct {uint32_t service, instance, port; uint8_t client; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
     uint32_t local_count;
-    struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
-    uint32_t remote_count;
+    QcomQrtrServer remote[QCOM_QRTR_MAX_REMOTE];
+    QcomQrtrServer *directory; /* optional caller storage, for MPSS links with more services than ADSP */
+    uint32_t remote_count, remote_limit, remote_dropped;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);
+/* Set once after init, before the first hello. The caller owns the storage for the lifetime of this link. */
+int qcom_qrtr_directory(QcomQrtr *q, QcomQrtrServer *storage, uint32_t count);
+const QcomQrtrServer *qcom_qrtr_server(const QcomQrtr *q, uint32_t index);
+/* Bind a reply port without advertising it as a service. */
+int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context);
 /* Adds one of our services (instance as announced: version | instance << 8) on port; announced to the remote after its hello, or at
  * once when that has been. Returns 0, or -1 when full. */
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);

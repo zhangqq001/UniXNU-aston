@@ -53,9 +53,10 @@ int main(int argc, char **argv)
     CHECK(argc == 4 || argc == 6);
     size_t disk_size, joined_size;
     Disk disk = {0};
-    disk.data = slurp(argv[1], &disk_size);
+    uint8_t *image_bytes = slurp(argv[1], &disk_size);
+    disk.data = image_bytes;
     disk.size = disk_size;
-    const uint8_t *joined = slurp(argv[3], &joined_size);
+    uint8_t *joined = slurp(argv[3], &joined_size);
     static FatVolume v;
     CHECK(fat_mount(&v, disk.size, disk_read, &disk) == FatOk);
 
@@ -128,12 +129,14 @@ int main(int argc, char **argv)
 
     if (argc == 6) {
         size_t expect_size;
-        const uint8_t *expect = slurp(argv[5], &expect_size);
+        uint8_t *expect = slurp(argv[5], &expect_size);
         FatFile frag;
         CHECK(fat_open(&v, argv[4], &frag) == FatOk && frag.size == expect_size);
         uint8_t *got = malloc(expect_size);
         CHECK(fat_read(&v, &frag, 0, got, expect_size) == FatOk && !memcmp(got, expect, expect_size));
         CHECK(fat_read(&v, &frag, 12345, got, expect_size - 12345) == FatOk && !memcmp(got, expect + 12345, expect_size - 12345));
+        free(got);
+        free(expect);
     }
 
     /* damage: a table entry pointing outside the volume stops the read with an error */
@@ -156,10 +159,17 @@ int main(int argc, char **argv)
                       broken[entry + 2] = (uint8_t)(big.first_cluster >> 16); broken[entry + 3] = (uint8_t)(big.first_cluster >> 24);}
         else {broken[entry] = (uint8_t)big.first_cluster; broken[entry + 1] = (uint8_t)(big.first_cluster >> 8);}
         (void)fat_read(&w, &big, 0, scratch, big.size);
+        free(scratch);
     }
     /* not a volume */
     memset(broken, 0, 512);
     CHECK(fat_mount(&w, bad.size, disk_read, &bad) == FatNotFat);
+    free(broken);
+    free(meta);
+    free(all);
+    free(headers);
+    free(joined);
+    free(image_bytes);
 
     printf("PASS modem firmware reader (%s): %u checks, %u disk reads\n", v.fat32 ? "FAT32" : "FAT16", checks, disk.reads);
     return 0;

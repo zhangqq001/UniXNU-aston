@@ -190,6 +190,7 @@ extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+extern int32_t native_aston_x70_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_audio_amps[6][4] __attribute__((weak_import));
 extern volatile int32_t native_adsp_audio[8] __attribute__((weak_import));
@@ -1460,6 +1461,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "SL%u %s", i, native_lookup_log[i]);
       at = put(out, at, cap, row, sizeof row);
     }
+  }
+  if (&native_aston_x70_stats && __atomic_load_n(&native_aston_x70_stats[0], __ATOMIC_ACQUIRE) == 1) {
+    char row[192];
+    const int32_t *s = native_aston_x70_stats;
+    snprintf(row, sizeof row, "[x70] smem=%d items=%x slave=%x ipa=%x dtb=%d/%d/%x mpss=%d/%d/%x gsi=%d/%d/%x ms=%d reg=%d",
+             s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
+    at = put(out, at, cap, row, sizeof row);
   }
   // Audio DSP bring-up (AdspProbe.cpp): stage and error, IPCC interrupts, the DSP's slave-kernel bits, SMEM items, AOSS mailbox, RSC id,
   // adsp.mbn KiB, ms to ready, GLINK messages in/out, channels up, opens nobody serves, last SCM result, rail votes; then its note.

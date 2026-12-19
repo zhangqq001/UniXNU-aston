@@ -289,6 +289,8 @@ jobs:
           done
           python3 UniXNU-aston/scripts/check-aston-gpu-host.py "$GITHUB_WORKSPACE/UniXNU/drivers/GopFramebuffer"
           python3 UniXNU-aston/scripts/check-aston-camera-host.py
+          python3 UniXNU-aston/scripts/check-qrtr-host.py
+          python3 UniXNU-aston/scripts/check-aston-x70-host.py
           python3 UniXNU-aston/scripts/check-aston-gauge-host.py
           python3 UniXNU-aston/scripts/check-boot-watchdog-policy.py
           python3 UniXNU-aston/scripts/check-gpu-power-host.py
@@ -376,15 +378,15 @@ jobs:
           import json, os, pathlib, subprocess, tomllib
           root = pathlib.Path(os.environ["WORK"])
           kernel = (root / "kernel/kernel.macho").read_bytes()
-          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats"):
+          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats", b"AstonX70Stats", b"modem_a:modem_dtb", b"modem_a:ipa_fws"):
               if tag not in kernel:
                   raise SystemExit(f"Missing feature marker {tag.decode()}")
           img = root / "payload/payload.img"
           menu = tomllib.loads(subprocess.check_output(["mtype", "-i", img, "::/EFI/UniXNU/unixnu.toml"]).decode())
           entries = {e["id"]:e for e in menu["entry"]}
           args = entries["xnu"]["args"].split()
-          if not {"sheng-wifi=5", "aston-camera=1"}.issubset(args):
-              raise SystemExit("Disabled Wi-Fi or camera")
+          if not {"sheng-wifi=5", "aston-camera=1", "aston-x70=1", "sheng-adsp=2"}.issubset(args):
+              raise SystemExit("Disabled Wi-Fi, camera or X70 survey")
           if entries["xnu-noids"]["args"].split() != args + ["aston-ids=0"]:
               raise SystemExit("Unexpected compatibility profile")
           if entries["slot-b"]["title"] != "Switch to Android (Slot A)":

@@ -2,6 +2,7 @@
 // Firmware files for the remote processors (they are never part of the build), from one of two places:
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
+// - "modem_a:NAME": the X70 layout check requires slot A and rejects an ADSP fallback to slot B;
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
 // Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
 // bring-up.
@@ -32,6 +33,7 @@ struct partition {
 };
 static struct partition *gPart;
 static FatVolume *gVolume;
+static unsigned gMountedSlot;
 
 // Bytes of the partition: whole blocks straight into to, the ends of a range through the one-block cache.
 static int partitionRead(void *context, uint64_t offset, void *to, size_t length)
@@ -73,6 +75,7 @@ static int mountPartition(void)
         if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
         p->cached = UINT64_MAX;
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+        if (!rc) gMountedSlot = i + 1;
     }
     if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
     gPart = p;
@@ -91,11 +94,12 @@ static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, s
     return fat_read(gVolume, &m->piece[piece], offset, to, length);
 }
 
-static int openModem(const char *name, struct modem_image **image, uint64_t *size)
+static int openModem(const char *name, struct modem_image **image, uint64_t *size, int require_a)
 {
     char path[48];
     int rc = mountPartition();
     if (rc) return rc;
+    if (require_a && gMountedSlot != 1) return ENXIO;
     struct modem_image *m = IOMallocType(struct modem_image);
     snprintf(path, sizeof path, "image/%s.b00", name);
     FatFile headers;
@@ -106,12 +110,14 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     uint8_t *bytes = rc ? NULL : IOMallocData(headers.size);
     if (!rc && fat_read(gVolume, &headers, 0, bytes, headers.size)) rc = EIO;
     if (!rc && qcom_mdt_split(&m->split, bytes, headers.size)) rc = EFTYPE;
+    if (!rc && require_a && m->split.piece[0].size != headers.size) rc = EFTYPE;
     if (bytes) IOFreeData(bytes, headers.size);
     for (unsigned i = 0; !rc && i < m->split.count; ++i) {
         if (!m->split.piece[i].size) continue;
         snprintf(path, sizeof path, "image/%s.b%02u", name, i);
         if (fat_open(gVolume, path, &m->piece[i])) rc = ENOENT;
         else if (m->piece[i].size < m->split.piece[i].size) rc = EFTYPE;
+        else if (require_a && m->piece[i].size != m->split.piece[i].size) rc = EFTYPE;
     }
     if (rc) {IOFreeType(m, struct modem_image); return rc;}
     *image = m;
@@ -129,8 +135,10 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 {
     struct sheng_fw *fw = IOMallocType(struct sheng_fw);
     int error;
-    if (!strncmp(path, "modem:", 6)) {
-        error = openModem(path + 6, &fw->modem, size);
+    if (!strncmp(path, "modem_a:", 8)) {
+        error = openModem(path + 8, &fw->modem, size, 1);
+    } else if (!strncmp(path, "modem:", 6)) {
+        error = openModem(path + 6, &fw->modem, size, 0);
     } else {
         vfs_context_t ctx = vfs_context_kernel();
         struct vnode_attr va;
