@@ -5,18 +5,45 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
+#include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include "AstonX70Firmware.h"
+#include "AstonX70Memory.h"
 
 extern "C" {
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
-void aston_x70_probe(const QcomSmem *smem);
+void aston_x70_probe(const QcomSmem *smem, unsigned mode);
+extern uint64_t gPhysBase, gPhysSize;
 int32_t native_aston_x70_stats[16];
+int32_t native_aston_x70_memory[8];
 }
 
-extern "C" void aston_x70_probe(const QcomSmem *smem)
+static void memorySurvey()
+{
+    unsigned policy = 0, option = 1;
+    if (PE_parse_boot_argn("outside-bs", &option, sizeof option) && !option) policy |= 1;
+    option = 1;
+    if (PE_parse_boot_argn("outside-splash-tail", &option, sizeof option) && !option) policy |= 2;
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    OSData *map = chosen ? OSDynamicCast(OSData, chosen->getProperty("darwinboot-memory-outside")) : nullptr;
+    OSData *keep = chosen ? OSDynamicCast(OSData, chosen->getProperty("darwinboot-memory-outside-kept")) : nullptr;
+    AstonX70Memory state = {};
+    int rc = aston_x70_memory(map ? map->getBytesNoCopy() : nullptr, map ? map->getLength() : 0,
+                              keep ? keep->getBytesNoCopy() : nullptr, keep ? keep->getLength() : 0,
+                              gPhysBase, gPhysSize, policy, &state);
+    OSSafeReleaseNULL(chosen);
+    // Only counters. Never publish the physical map or use it to access RAM during the survey.
+    int32_t *m = native_aston_x70_memory;
+    m[0] = 1; m[1] = rc;
+    m[2] = (int32_t)state.ranges; m[3] = (int32_t)state.low_ranges;
+    m[4] = (int32_t)(state.low_bytes >> 16); m[5] = (int32_t)state.matched;
+    m[6] = (int32_t)state.kept; m[7] = (int32_t)state.policy;
+}
+
+extern "C" void aston_x70_probe(const QcomSmem *smem, unsigned mode)
 {
     if (__atomic_load_n(&native_aston_x70_stats[0], __ATOMIC_ACQUIRE)) return;
     uint64_t began = mach_absolute_time();
@@ -27,6 +54,7 @@ extern "C" void aston_x70_probe(const QcomSmem *smem)
     snapshot[2] = (int32_t)survey.items;
     snapshot[3] = survey.slave_present ? (int32_t)survey.slave : -1;
     snapshot[4] = survey.ipa_present ? (int32_t)survey.ipa : -1;
+    if (mode == 2) memorySurvey();
     auto *scratch = static_cast<QcomMdtImage *>(IOMallocData(sizeof(QcomMdtImage)));
     for (unsigned i = 0; i < AstonX70ImageCount; ++i) {
         uint64_t bytes = 0;
@@ -51,6 +79,8 @@ extern "C" void aston_x70_probe(const QcomSmem *smem)
     IORegistryEntry *parent = IOService::getPlatform();
     if (entry && parent && entry->init()) {
         entry->setName("AstonX70");
+        if (mode == 2 && !entry->setProperty("AstonX70Memory", native_aston_x70_memory,
+                                              sizeof native_aston_x70_memory)) snapshot[15] = EIO;
         if (!entry->setProperty("AstonX70Stats", snapshot, sizeof snapshot) ||
             !entry->attachToParent(parent, gIOServicePlane)) snapshot[15] = EIO;
     } else snapshot[15] = ENXIO;

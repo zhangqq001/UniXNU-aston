@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../AstonX70Link.h"
+#include "../AstonX70Edge.h"
+#include "../AstonX70Memory.h"
 #include "../AstonX70Firmware.h"
 #include "../QcomSmp2p.h"
 
@@ -180,6 +182,47 @@ static void test_survey(void)
     CHECK(!aston_x70_survey(&smem, &survey) && !survey.slave_present);
     CHECK(!qcom_smem_alloc(&smem, &part, 479, 8));
     CHECK(aston_x70_survey(&smem, &survey) == QcomSmemCorrupt);
+}
+
+static void test_smem_bounds(void)
+{
+    uint32_t data[256] = {0}, saved[256], off = 0, bytes = 0;
+    QcomSmem smem = {(volatile uint8_t *)data, sizeof data};
+    QcomSmemPartition part = {64, 768, 64, 0, 1};
+    uint32_t *p = data + part.offset / 4, *top = p + (part.size - part.cacheline) / 4;
+    p[3] = 32;
+    p[4] = part.size;
+    CHECK(qcom_smem_alloc(&smem, &part, 428, UINT32_MAX) == QcomSmemNoSpace);
+    CHECK(qcom_smem_alloc(&smem, &part, 428, UINT32_MAX - 7) == QcomSmemNoSpace);
+    CHECK(qcom_smem_alloc(&smem, &part, 428, 0) == QcomSmemNoSpace);
+    CHECK(!qcom_smem_alloc(&smem, &part, 428, 12));
+    CHECK(p[3] == 64 && p[9] == 16 && p[10] == 4);
+    p[4] -= 64 + 32;
+    top[0] = 0xa5a5u | 480u << 16;
+    top[1] = 32;
+    CHECK(!qcom_smem_find(&smem, &part, 480, &off, &bytes));
+    CHECK(off == part.offset + p[4] && bytes == 32);
+    CHECK(qcom_smem_find(&smem, &part, 479, &off, &bytes) == QcomSmemMissing);
+    /* A failed traversal must leave both lists and their free cursors intact. */
+    const uint32_t bad[][2] = {{3, 0}, {3, 36}, {3, 65}, {3, 700}, {3, UINT32_MAX},
+        {4, 32}, {4, 671}, {4, 676}, {4, 764}, {4, 772}, {4, UINT32_MAX},
+        {9, UINT32_MAX}, {9, 18}, {10, 17}, {10, 4u << 16}, {10, 0xffff0000u},
+        {177, 31}, {177, 36}, {177, UINT32_MAX}, {178, 33}};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        uint32_t *field = p + bad[i][0], before = *field;
+        *field = bad[i][1];
+        memcpy(saved, data, sizeof data);
+        CHECK(qcom_smem_find(&smem, &part, 479, &off, &bytes) == QcomSmemCorrupt);
+        CHECK(qcom_smem_alloc(&smem, &part, 479, 8) == QcomSmemCorrupt);
+        CHECK(!memcmp(saved, data, sizeof data));
+        *field = before;
+    }
+    CHECK(qcom_smem_find(&smem, &part, 480, NULL, &bytes) == QcomSmemBadPartition);
+    ++smem.base;
+    CHECK(qcom_smem_find(&smem, &part, 428, &off, &bytes) == QcomSmemBadPartition);
+    --smem.base;
+    part.offset = 0xffffffc0;
+    CHECK(qcom_smem_find(&smem, &part, 428, &off, &bytes) == QcomSmemBadPartition);
 }
 
 static int header(void *ctx, uint64_t at, void *to, size_t len)
@@ -460,6 +503,139 @@ static void test_link(void)
     CHECK(!l.up && !l.glink && !l.channel);
 }
 
+static void edge_ring(void *ctx, uint32_t client, uint32_t signal)
+{
+    unsigned *counts = ctx;
+    CHECK(client == 2 && (signal == 0 || signal == 2));
+    ++counts[signal];
+}
+static void test_edge(unsigned scenario)
+{
+    static uint32_t words[0x40000 / 4], before[0x40000 / 4];
+    static uint8_t buffers[AstonX70IntentBytes * AstonX70Intents], remote[512 * 10];
+    static AstonX70Edge e, other;
+    static QcomGlink peer;
+    memset(&e, 0, sizeof e); memset(&other, 0, sizeof other);
+    memset(words, 0, sizeof words);
+    QcomSmem s = {(volatile uint8_t *)words, sizeof words};
+    uint32_t *toc = words + (sizeof words - 4096) / 4, *p = words + 0x1000/4;
+    toc[0] = 0x434f5424; toc[1] = 1; toc[2] = 2;
+    toc[8] = 0x1000; toc[9] = 0x18000; toc[11] = 1; toc[12] = 64;
+    p[0] = 0x54525024; p[1] = 1; p[2] = p[4] = 0x18000; p[3] = 32;
+    uint32_t *audio = words + 0x20000/4;
+    toc[20] = 0x20000; toc[21] = 0x10000; toc[23] = 2; toc[24] = 64;
+    memset(audio, 0x45, 0x10000);
+    audio[0] = 0x54525024; audio[1] = 2; audio[2] = audio[4] = 0x10000; audio[3] = 32;
+    uint8_t sentinel[0x10000]; memcpy(sentinel, audio, sizeof sentinel);
+    unsigned bells[3] = {0};
+    CHECK(aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers-1, edge_ring, bells) == AstonX70Invalid);
+    CHECK(aston_x70_edge_start(&e, 0) == AstonX70Invalid && !bells[2]);
+    p[4] = 256;
+    memcpy(before, words, sizeof words);
+    CHECK(aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells) == AstonX70Invalid);
+    CHECK(!memcmp(before, words, sizeof words));
+    p[4] = p[2];
+    CHECK(!aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells));
+    CHECK(!bells[0] && !bells[2] && e.phase == AstonX70EdgePrepared && !e.glink.rx.data);
+    CHECK(!qcom_smp2p_check_in(e.smp.out, 1, 0));
+    QcomSmp2p view = {.in = e.smp.out};
+    CHECK(qcom_smp2p_find_in(&view, "master-kernel") == 0 && qcom_smp2p_find_in(&view, "ipa") == 1);
+    memcpy(before, words, sizeof words);
+    CHECK(aston_x70_edge_prepare(&other, &s, buffers, sizeof buffers, edge_ring, bells) == AstonX70Busy);
+    CHECK(!memcmp(before, words, sizeof words));
+    CHECK(!aston_x70_edge_start(&e, 100) && bells[2] == 1);
+    CHECK(aston_x70_edge_start(&e, 200) == AstonX70Invalid);
+    CHECK(aston_x70_edge_pump(&e, 300) == AstonX70Waiting && !bells[0]);
+    if (scenario == 1) {
+        CHECK(aston_x70_edge_pump(&e, 30100) == AstonX70Timeout);
+        CHECK(e.phase == AstonX70EdgeStopped && !e.link.glink);
+        CHECK(!memcmp(before, words, sizeof words));
+        return;
+    }
+    uint32_t at, n;
+    CHECK(!qcom_smem_alloc(&s, &e.part, AstonX70Inbound, QCOM_SMP2P_ITEM_BYTES));
+    CHECK(!qcom_smem_find(&s, &e.part, AstonX70Inbound, &at, &n));
+    CHECK(aston_x70_edge_pump(&e, 301) == AstonX70Waiting);
+    QcomSmp2p mss;
+    qcom_smp2p_init_out(&mss, words + at / 4, 1, 0);
+    CHECK(qcom_smp2p_add_entry(&mss, "slave-kernel") == 0);
+    CHECK(qcom_smp2p_update(&mss, 0, 0xff, AstonX70Handover));
+    CHECK(aston_x70_edge_pump(&e, 302) == AstonX70Waiting && !e.ready_seen && e.handover_seen);
+    CHECK(qcom_smp2p_update(&mss, 0, 0xff, AstonX70Ready));
+    CHECK(aston_x70_edge_pump(&e, 303) == AstonX70Waiting && e.ready_seen && !bells[0]);
+    CHECK(!qcom_smem_alloc(&s, &e.part, AstonX70Rx, AstonX70FifoBytes));
+    CHECK(!qcom_smem_find(&s, &e.part, AstonX70Rx, &at, &n));
+    volatile uint32_t *d = words + e.desc_offset / 4;
+    QcomGlinkFifo tx = {d+3,d+2,s.base+at,n}, rx = {d+1,d,s.base+e.tx_offset,AstonX70FifoBytes};
+    qcom_glink_init(&peer, tx, rx, NULL, NULL);
+    QcomGlinkClient client = {NULL, peer_rx};
+    QcomGlinkChannel *pc = qcom_glink_channel(&peer, "IPCRTR", 512, 10, remote, &client, NULL, 1);
+    CHECK(pc);
+    for (unsigned i = 0; i < 8; ++i) {
+        CHECK(qcom_glink_poll(&peer) >= 0);
+        CHECK(aston_x70_edge_pump(&e, 305 + i) == AstonX70Waiting);
+    }
+    CHECK(pc->up && e.link.up && bells[0] && e.rx_offset == at && e.rx_bytes == n);
+    uint8_t pdu[256];
+    CHECK(!qcom_glink_send(&peer, pc, pdu, ctrl(pdu, 2, 0, 0, 0)));
+    CHECK(!qcom_glink_send(&peer, pc, pdu, ctrl(pdu, 4, 11, 1, 90)));
+    CHECK(!aston_x70_edge_pump(&e, 313) && e.phase == AstonX70EdgeLive);
+    CHECK(aston_x70_sample(&e.link, 314) == AstonX70Waiting);
+    CHECK(!aston_x70_edge_pump(&e, 314) && e.link.control.pending);
+    if (scenario == 2) mss.out[4] |= QCOM_SMP2P_FLAG_RESTART_DONE;
+    else if (scenario == 3) d[3] = n;
+    else CHECK(qcom_smp2p_update(&mss, 0, 0xff, AstonX70Fatal));
+    memcpy(before, words, sizeof words);
+    int expected = scenario == 2 ? AstonX70Changed : scenario == 3 ? AstonX70Invalid : AstonX70Transport;
+    CHECK(aston_x70_edge_pump(&e, 315) == expected && e.phase == AstonX70EdgeStopped);
+    CHECK(!e.link.control.pending && !e.link.scan.active && !e.link.up && !e.ring);
+    CHECK(aston_x70_edge_pump(&e, 316) == AstonX70Invalid);
+    aston_x70_edge_stop(&e);
+    CHECK(!memcmp(before, words, sizeof words) && !memcmp(sentinel, audio, sizeof sentinel));
+}
+
+static void test_memory(void)
+{
+    uint64_t runs[128] = {0xccf80000, 0x07d80000, 0x280000000ull, 0x8000000};
+    uint64_t keep[4] = {0xd0000000, 65536, 0xd1000000, 4194304};
+    const uint64_t base = UINT64_C(0x100000000), bytes = UINT64_C(0x130000000);
+    AstonX70Memory m;
+#define INSPECT() aston_x70_memory(runs, sizeof runs, keep, sizeof keep, base, bytes, 3, &m)
+    CHECK(INSPECT() == 0 && m.ranges == 2 && m.low_ranges == 1 && m.low_bytes == 0x07d80000 &&
+          m.matched == AstonX70PoolBytes && m.kept == 1 && m.policy == 3);
+    CHECK(aston_x70_memory(runs, sizeof runs - 1, keep, sizeof keep, base, bytes, 3, &m) == AstonX70MapMalformed);
+    CHECK(!m.matched);
+    CHECK(aston_x70_memory(NULL, 0, keep, sizeof keep, base, bytes, 3, &m) == AstonX70NoMap);
+    CHECK(aston_x70_memory(runs, sizeof runs, keep, 16, base, bytes, 3, &m) == AstonX70NotKept);
+    CHECK(aston_x70_memory(runs, sizeof runs, keep, sizeof keep, base, bytes, 1, &m) == AstonX70MapPolicy);
+    CHECK(aston_x70_memory(runs, sizeof runs, keep, sizeof keep, 0xd0000000, 0x2000000, 3, &m) == AstonX70KernelOverlap);
+    CHECK(aston_x70_memory(runs, sizeof runs, keep, sizeof keep, UINT64_MAX, 2, 3, &m) == AstonX70MapMalformed);
+    keep[3] = 0x300000;
+    CHECK(INSPECT() == AstonX70NotKept);
+    keep[3] = 4194304;
+    runs[0] = 0xd1000000; runs[1] = 4194304;
+    CHECK(INSPECT() == 0);
+    runs[0] += 65536;
+    CHECK(INSPECT() == AstonX70NotFree && !m.matched);
+    runs[0] -= 65536; runs[1] -= 65536;
+    CHECK(INSPECT() == AstonX70NotFree && !m.matched);
+    runs[1] += 65536; runs[2] = 0xd1300000;
+    CHECK(INSPECT() == AstonX70MapMalformed && !m.matched);
+    runs[2] = base;
+    CHECK(INSPECT() == AstonX70KernelOverlap && !m.matched);
+    runs[2] = 0xffffffffffff0000ULL;
+    CHECK(INSPECT() == AstonX70MapMalformed && !m.matched);
+    runs[2] = runs[3] = 0; runs[4] = 0xd2000000; runs[5] = 0x300000;
+    CHECK(INSPECT() == AstonX70MapMalformed && !m.matched);
+    memset(runs, 0, sizeof runs);
+    CHECK(INSPECT() == AstonX70NoMap && !m.matched);
+    runs[0] = 0xd1000000; runs[1] = 0x480000;
+    uint8_t unaligned[sizeof runs + 1];
+    memcpy(unaligned + 1, runs, sizeof runs);
+    CHECK(!aston_x70_memory(unaligned + 1, sizeof runs, keep, sizeof keep, base, bytes, 3, &m));
+#undef INSPECT
+}
+
 static void replay(void)
 {
     AstonX70Control l;
@@ -488,6 +664,9 @@ static void replay(void)
 int main(int argc, char **argv)
 {
     test_parser(); test_router(); test_firmware(); test_survey(); test_link(); test_credit(0); test_credit(1);
+    for (unsigned i = 0; i < 4; ++i) test_edge(i);
+    test_memory();
+    test_smem_bounds();
     if (argc == 2 && !strcmp(argv[1], "--replay")) replay();
     printf("PASS Aston X70 control, GLINK, SMEM and firmware: %u checks\n", checks);
     return 0;

@@ -144,7 +144,7 @@ kernel_args = [
   # the DSP is started (sheng-adsp=2, firmware read in place from modem_a, adspslpi 0x9ea00000 + 0x4880000 on this board).
   "sheng-battery=2", "sheng-adsp=2",
   # Read-only X70 firmware and SMEM check. No MPSS reset, power votes, EFS access or radio commands.
-  "ax70=1",
+  "ax70=2", "outside-bs=0", "outside-splash-tail=0",
   # Panel brightness: DCS 0x51 to the AA551 panel over DSI0 (AstonPanel.cpp) for AppleARMBacklight.cpp, paired with appsync=1
   # (BacklightMode.m switches CoreBrightness VMBLControl -> BLControl over AppleARMBacklight).
   "sheng-backlight=2", "appsync=1",
@@ -214,6 +214,11 @@ confirm_args = ["data-reset=1", "data-reset=2"]
 [payload.adt]
 chip_id = "8142"
 owned_memory_size = "0x130000000"
+# Advertise the loader's final conventional memory map outside the kernel.
+# Protect the existing audio DMA buffer and the prospective X70 workspace
+# from VM adoption. A kept range alone is never evidence of free memory.
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = ["0xd0000000:0x10000", "0xd1000000:0x400000"]
 packed_data_ramdisk = true
 persistent_data = true
 unique_chip_id = "required"

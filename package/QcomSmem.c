@@ -23,7 +23,8 @@ static uint32_t align_up(uint32_t value, uint32_t to) {return (value + to - 1) &
 
 int qcom_smem_partition(const QcomSmem *smem, uint16_t host, uint16_t remote, QcomSmemPartition *out)
 {
-    if (!smem || !smem->base || smem->size < 0x2000 || (smem->size & 0xfff)) return QcomSmemNoTable;
+    if (!smem || !smem->base || ((uintptr_t)smem->base & 3) || !out || smem->size < 0x2000 || (smem->size & 0xfff))
+        return QcomSmemNoTable;
     const uint32_t toc = smem->size - 0x1000;
     if (rd(smem, toc) != TOC_MAGIC || rd(smem, toc + 4) != 1) return QcomSmemNoTable;
     const uint32_t count = rd(smem, toc + 8);
@@ -35,7 +36,7 @@ int qcom_smem_partition(const QcomSmem *smem, uint16_t host, uint16_t remote, Qc
         if (!offset || !size) continue;
         if (!((h0 == host && h1 == remote) || (h0 == remote && h1 == host))) continue;
         if (!fits(offset, size, toc) || size < PART_HEADER + 2 * ENTRY || (offset & 7)) return QcomSmemBadPartition;
-        if (cacheline & (cacheline - 1)) return QcomSmemBadPartition;
+        if ((size & 3) || cacheline > size || (cacheline & (cacheline - 1))) return QcomSmemBadPartition;
         if (rd(smem, offset) != PART_MAGIC || rd(smem, offset + 4) != hosts || rd(smem, offset + 8) != size) return QcomSmemBadPartition;
         const uint32_t free_uncached = rd(smem, offset + 12), free_cached = rd(smem, offset + 16);
         if (free_uncached < PART_HEADER || free_uncached > free_cached || free_cached > size) return QcomSmemBadPartition;
@@ -45,10 +46,18 @@ int qcom_smem_partition(const QcomSmem *smem, uint16_t host, uint16_t remote, Qc
     return QcomSmemNoPartition;
 }
 
-/* Walks the uncached list; returns the offset (relative to the partition) where it ends, or the item's entry when found. */
-static int walk_uncached(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t *at_out, int *found)
+/* Return a validated data offset and size from one snapshot of the entry.
+ * A miss returns the free cursor relative to the partition for allocation. */
+static int walk_uncached(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item,
+                         uint32_t *at_out, uint32_t *length, int *found)
 {
+    if (!smem || !smem->base || ((uintptr_t)smem->base & 3) || !p || p->size < PART_HEADER ||
+        (p->offset & 3) || (p->size & 3) ||
+        !fits(p->offset, p->size, smem->size) || !p->cacheline || p->cacheline > p->size ||
+        (p->cacheline & (p->cacheline - 1))) return QcomSmemBadPartition;
     const uint32_t end = rd(smem, p->offset + 12);
+    const uint32_t cached = rd(smem, p->offset + 16);
+    if (end < PART_HEADER || ((end | cached) & 3) || end > cached || cached > p->size) return QcomSmemCorrupt;
     uint32_t at = PART_HEADER;
     *found = 0;
     while (at < end) {
@@ -56,8 +65,14 @@ static int walk_uncached(const QcomSmem *smem, const QcomSmemPartition *p, uint1
         const uint32_t w0 = rd(smem, p->offset + at), size = rd(smem, p->offset + at + 4), pads = rd(smem, p->offset + at + 8);
         if ((w0 & 0xffff) != CANARY) return QcomSmemCorrupt;
         const uint32_t padding_header = pads >> 16;
-        if ((uint64_t)at + ENTRY + padding_header + size > end) return QcomSmemCorrupt;
-        if ((w0 >> 16) == item) {*found = 1; *at_out = at; return QcomSmemOk;}
+        if (((padding_header | size) & 3) || (pads & 0xffff) > size ||
+            (uint64_t)at + ENTRY + padding_header + size > end) return QcomSmemCorrupt;
+        if ((w0 >> 16) == item) {
+            *found = 1;
+            *at_out = p->offset + at + ENTRY + padding_header;
+            *length = size - (pads & 0xffff);
+            return QcomSmemOk;
+        }
         at += ENTRY + padding_header + size;
     }
     if (at != end) return QcomSmemCorrupt;
@@ -67,40 +82,40 @@ static int walk_uncached(const QcomSmem *smem, const QcomSmemPartition *p, uint1
 
 int qcom_smem_find(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t *offset, uint32_t *size)
 {
+    if (!offset || !size) return QcomSmemBadPartition;
     uint32_t at;
-    int found, rc = walk_uncached(smem, p, item, &at, &found);
+    int found, rc = walk_uncached(smem, p, item, &at, size, &found);
     if (rc) return rc;
-    if (found) {
-        const uint32_t bytes = rd(smem, p->offset + at + 4), pads = rd(smem, p->offset + at + 8);
-        if ((pads & 0xffff) > bytes) return QcomSmemCorrupt;
-        *offset = p->offset + at + ENTRY + (pads >> 16);
-        *size = bytes - (pads & 0xffff);
-        return QcomSmemOk;
-    }
+    if (found) {*offset = at; return QcomSmemOk;}
     /* Cached items: each entry sits at the end of its cache line slot, its data right below it. */
     const uint32_t header = align_up(ENTRY, p->cacheline), last = rd(smem, p->offset + 16);
-    if (p->size < header) return QcomSmemCorrupt;
-    uint32_t e = p->size - header;
-    while (e > last) {
+    if (p->size < header || last < at || (last & 3) || last > p->size) return QcomSmemCorrupt;
+    uint32_t upper = p->size;
+    while (upper > last) {
+        if (upper - last < header) return QcomSmemCorrupt;
+        const uint32_t e = upper - header;
         const uint32_t w0 = rd(smem, p->offset + e), bytes = rd(smem, p->offset + e + 4), pads = rd(smem, p->offset + e + 8);
-        if ((w0 & 0xffff) != CANARY || bytes > e || (pads & 0xffff) > bytes) return QcomSmemCorrupt;
+        if ((w0 & 0xffff) != CANARY || (bytes & 3) || bytes > e - last || (pads & 0xffff) > bytes)
+            return QcomSmemCorrupt;
         if ((w0 >> 16) == item) {*offset = p->offset + e - bytes; *size = bytes - (pads & 0xffff); return QcomSmemOk;}
-        if (e < bytes + header) return QcomSmemCorrupt;
-        e -= bytes + header;
+        upper = e - bytes;
     }
     return QcomSmemMissing;
 }
 
 int qcom_smem_alloc(const QcomSmem *smem, const QcomSmemPartition *p, uint16_t item, uint32_t size)
 {
-    uint32_t at;
-    int found, rc = walk_uncached(smem, p, item, &at, &found);
+    uint32_t at, offset, bytes;
+    int found, rc = walk_uncached(smem, p, item, &at, &bytes, &found);
     if (rc) return rc;
     if (found) return QcomSmemExists;
-    uint32_t offset, bytes;
-    if (qcom_smem_find(smem, p, item, &offset, &bytes) == QcomSmemOk) return QcomSmemExists;
+    rc = qcom_smem_find(smem, p, item, &offset, &bytes);
+    if (rc != QcomSmemMissing) return rc ? rc : QcomSmemExists;
     const uint32_t aligned = align_up(size, 8), need = ENTRY + aligned;
-    if (!size || aligned < size || (uint64_t)at + need > rd(smem, p->offset + 16)) return QcomSmemNoSpace;
+    const uint32_t last = rd(smem, p->offset + 16);
+    if (at != rd(smem, p->offset + 12) || (last & 3)) return QcomSmemCorrupt;
+    if (!size || aligned < size || need < aligned || last > p->size || (uint64_t)at + need > last)
+        return QcomSmemNoSpace;
     qcom_smem_write32(smem, p->offset + at, CANARY | (uint32_t)item << 16);
     qcom_smem_write32(smem, p->offset + at + 4, aligned);
     qcom_smem_write32(smem, p->offset + at + 8, aligned - size);  /* padding_data, padding_header 0 */

@@ -371,22 +371,27 @@ jobs:
             --variant "xnu-noids|iOS previous service policy|aston-ids=0" \
             --variant "xnu-idle3|iOS deep idle (cooler CPU)|armcpu-idle=3" \
             --variant "xnu-120hz|iOS 120Hz (high refresh)|vsync=120" \
-            --variant "xnu-diag|iOS diag (full logs)|log-gpu=1 log-display=1 log-power=1 log-input=1 log-bluetooth=2 log-wifi=1"
+            --variant "xnu-diag|iOS diag (full logs)|ax70=1 !outside-bs !outside-splash-tail log-gpu=1 log-display=1 log-power=1 log-input=1 log-bluetooth=2 log-wifi=1"
       - name: Verify kernel features and fallback menu
         run: |
           python3 - <<'PY'
           import json, os, pathlib, subprocess, tomllib
           root = pathlib.Path(os.environ["WORK"])
           kernel = (root / "kernel/kernel.macho").read_bytes()
-          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats", b"AstonX70Stats", b"modem_a:modem_dtb", b"modem_a:ipa_fws"):
+          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats", b"AstonX70Stats", b"AstonX70Memory", b"modem_a:modem_dtb", b"modem_a:ipa_fws"):
               if tag not in kernel:
                   raise SystemExit(f"Missing feature marker {tag.decode()}")
           img = root / "payload/payload.img"
           menu = tomllib.loads(subprocess.check_output(["mtype", "-i", img, "::/EFI/UniXNU/unixnu.toml"]).decode())
           entries = {e["id"]:e for e in menu["entry"]}
           args = entries["xnu"]["args"].split()
-          if not {"sheng-wifi=5", "aston-camera=1", "ax70=1", "sheng-adsp=2"}.issubset(args):
+          if not {"sheng-wifi=5", "aston-camera=1", "ax70=2", "outside-bs=0", "outside-splash-tail=0", "sheng-adsp=2"}.issubset(args):
               raise SystemExit("Disabled Wi-Fi, camera or X70 survey")
+          if "ax70=1" not in entries["xnu-diag"]["args"].split():
+              raise SystemExit("Missing basic diagnostic survey")
+          adt = subprocess.check_output(["mtype", "-i", img, "::/EFI/UniXNU/Payloads/kernel.macho.adt"])
+          if any(adt.count(k + b"\0") != 1 for k in (b"darwinboot-memory-outside", b"darwinboot-memory-outside-kept")):
+              raise SystemExit("Missing or duplicate external memory table")
           if entries["xnu-noids"]["args"].split() != args + ["aston-ids=0"]:
               raise SystemExit("Unexpected compatibility profile")
           if entries["slot-b"]["title"] != "Switch to Android (Slot A)":

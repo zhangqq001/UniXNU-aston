@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "package"
 if not PKG.is_dir():
     PKG = ROOT / "kits/sheng"
-FW = ["QcomMdt.c", "QcomSmem.c", "QcomSmp2p.c", "AstonX70Firmware.c"]
-CONTROL = ["QcomGlink.c", "QcomQrtr.c", "AstonX70Control.c", "AstonX70Link.c"]
+FW = ["QcomMdt.c", "QcomSmem.c", "QcomSmp2p.c", "AstonX70Firmware.c", "AstonX70Memory.c"]
+CONTROL = ["QcomGlink.c", "QcomQrtr.c", "AstonX70Control.c", "AstonX70Link.c", "AstonX70Edge.c"]
 FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 
