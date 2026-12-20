@@ -8,13 +8,15 @@ extern "C" {
 
 enum {
     AstonX70RmtfsService = 14, AstonX70RmtfsInstance = 1, AstonX70RmtfsPort = 0x4002,
-    AstonX70RmtfsSector = 512, AstonX70RmtfsWindow = 0x280000, AstonX70RmtfsFiles = 4
+    AstonX70RmtfsSector = 512, AstonX70RmtfsWindow = 0x280000,
+    AstonX70RmtfsCoreFiles = 4, AstonX70RmtfsFiles = 6
 };
 
 typedef struct {uint8_t *bytes; uint32_t length;} AstonX70RmtfsSpan;
 typedef struct {
-    /* Private, disposable copies in fs1, fs2, fsc, fsg order. Original storage
-     * stays outside this interface. No callbacks, DMA, or address translation. */
+    /* Private, disposable copies in fs1, fs2, fsc, fsg, oem_stanvbk, oem_dycnvbk order.
+     * Core slots 0..3 are mandatory; slots 4..5 are optional ({NULL, 0} if absent).
+     * Original storage stays outside this interface. No callbacks, DMA, or address translation. */
     AstonX70RmtfsSpan files[AstonX70RmtfsFiles], window;
     uint32_t bus_address; /* caller's 32-bit address token, never dereferenced */
 } AstonX70RmtfsRam;
@@ -22,14 +24,17 @@ typedef struct {
 typedef struct {
     AstonX70RmtfsRam ram;
     QcomQrtr *router;
-    uint32_t client, opened, granted[AstonX70RmtfsFiles], errors;
-    uint32_t received, refused, lost, flush_refused;
+    uint32_t client, opened, granted, errors;
+    uint32_t owner[AstonX70RmtfsFiles];
+    uint32_t received, refused, lost, sync_ok;
+    uint32_t last_refused;
+    char refused_path[32];
     uint64_t read_sectors, written_sectors;
 } AstonX70Rmtfs;
 
 /* Single owner, set up once on a fresh MPSS IPCRTR link, before HELLO is
  * received. All buffers must stay private to the caller and survive the link.
- * This volatile backend cannot acknowledge durable writes or force sync.
+ * All writes stay inside the volatile RAM copies; UFS is never modified.
  * The caller discards the working copies when the session is destroyed. */
 int aston_x70_rmtfs_check(AstonX70Rmtfs *fs, const AstonX70RmtfsRam *ram, AstonX70RmtfsSpan owner);
 int aston_x70_rmtfs_bind(AstonX70Rmtfs *fs, QcomQrtr *router, const AstonX70RmtfsRam *ram);

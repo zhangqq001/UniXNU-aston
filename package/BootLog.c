@@ -194,6 +194,7 @@ extern int32_t native_aston_x70_stats[16] __attribute__((weak_import));
 extern int32_t native_aston_x70_memory[8] __attribute__((weak_import));
 extern int32_t native_aston_x70_power[7] __attribute__((weak_import));
 extern int32_t native_aston_x70_boot[24] __attribute__((weak_import));
+extern char native_aston_x70_diag[128] __attribute__((weak_import));
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_audio_amps[6][4] __attribute__((weak_import));
 extern volatile int32_t native_adsp_audio[8] __attribute__((weak_import));
@@ -501,6 +502,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                "[x70boot] st=%d err=%d fn=%x x0=%d x1=%d fl=%x sl=%x ms=%d lk=%x sv=%d rx=%d rf=%d rd=%d wr=%d flr=%d uv=%x ui=%x dm=%d ns=%x wd=%d da=%x tx=%d sr=%d",
                b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14],
                b[15], b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&native_aston_x70_diag && native_aston_x70_diag[0]) {
+      snprintf(row, sizeof row, "[x70diag] %.127s", native_aston_x70_diag);
       at = put(out, at, cap, row, sizeof row);
     }
   }
@@ -1999,6 +2004,7 @@ static size_t log_groups_filter(char *text, size_t length) {
           || !strncmp(text + in, "[x70mem] ", 9)
           || !strncmp(text + in, "[x70pwr] ", 9)
           || !strncmp(text + in, "[x70boot] ", 10)
+          || !strncmp(text + in, "[x70diag] ", 10)
           || ((log_group_on >> log_tag_group(text + in + 1)) & 1);
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}

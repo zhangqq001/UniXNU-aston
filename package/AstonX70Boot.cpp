@@ -32,6 +32,7 @@ void sheng_adsp_ipcc_ring(uint32_t client, uint32_t signal);
 void sheng_adsp_ipcc_attach_mpss(void (*wake_fn)(uint32_t bits));
 bool aston_x70_ready_for_boot(void);
 void aston_x70_publish_boot(const int32_t words[24]);
+void aston_x70_publish_diag(const char *text);
 void aston_x70_boot_start(const QcomSmem *smem, const AstonX70Power *plan);
 }
 
@@ -49,7 +50,8 @@ constexpr uint64_t kScmPa = AstonX70PoolBase + 0x10000;
 constexpr uint64_t kScmSize = 0x1000;
 constexpr uint64_t kRmtfsPa = AstonX70PoolBase + 0x80000;
 constexpr uint64_t kRmtfsSize = AstonX70RmtfsWindow;
-constexpr uint64_t kMaxNvBytes = 16u * 1024 * 1024;
+constexpr uint64_t kMaxNvBytes = 32u * 1024 * 1024;
+constexpr uint16_t kSmemSsrReasonMss0 = 611;
 
 struct Window {
     IOMemoryMap *map;
@@ -72,6 +74,10 @@ struct BootState {
     bool mpssAuthAttempted;
     bool powerHeld;
     bool handoverReleased;
+    bool everLive;
+    uint32_t lastLinkFlags;
+    uint32_t maxRemote;
+    char lastDiag[128];
 };
 
 BootState gBoot;
@@ -194,24 +200,42 @@ void ringCb(void *, uint32_t client, uint32_t signal) {
 }
 
 int loadNvReadOnly() {
-    static const char *const names[AstonX70RmtfsFiles] = {"modemst1", "modemst2", "fsc", "fsg"};
+    static const char *const names[AstonX70RmtfsFiles] = {
+        "modemst1", "modemst2", "fsc", "fsg", "oem_stanvbk", "oem_dycnvbk"
+    };
     if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
     uint32_t mask = 0;
     for (unsigned i = 0; i < AstonX70RmtfsFiles; ++i) {
+        const bool optional = i >= AstonX70RmtfsCoreFiles;
         uint32_t lun = 0;
         uint64_t first = 0, blocks = 0;
-        if (!native_ufs_part_find(names[i], &lun, &first, &blocks) || !blocks) return ENOENT;
+        if (!native_ufs_part_find(names[i], &lun, &first, &blocks) || !blocks) {
+            if (optional) continue;
+            return ENOENT;
+        }
         const uint64_t bytes = blocks * 4096ULL;
-        if (bytes > kMaxNvBytes) return EFBIG;
+        if (bytes > kMaxNvBytes) {
+            if (optional) continue;
+            return EFBIG;
+        }
         uint8_t *buf = static_cast<uint8_t *>(IOMallocData(static_cast<vm_size_t>(bytes)));
-        if (!buf) return ENOMEM;
+        if (!buf) {
+            if (optional) continue;
+            return ENOMEM;
+        }
+        bool ok = true;
         for (uint64_t done = 0; done < blocks;) {
             const uint32_t chunk = (blocks - done) > 64 ? 64u : static_cast<uint32_t>(blocks - done);
             if (!native_ufs_part_read(lun, first + done, chunk, buf + done * 4096ULL)) {
-                IOFreeData(buf, static_cast<vm_size_t>(bytes));
-                return EIO;
+                ok = false;
+                break;
             }
             done += chunk;
+        }
+        if (!ok) {
+            IOFreeData(buf, static_cast<vm_size_t>(bytes));
+            if (optional) continue;
+            return EIO;
         }
         gBoot.nvBuf[i] = buf;
         gBoot.nvLen[i] = static_cast<uint32_t>(bytes);
@@ -275,21 +299,75 @@ void cleanupBeforeStart() {
     }
 }
 
+void readFatalReason(char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    if (!gBoot.smem.base || !gBoot.smem.size) return;
+    uint32_t off = 0, sz = 0;
+    int found = -1;
+    if (gBoot.edge && gBoot.edge->part.size) {
+        found = qcom_smem_find(&gBoot.smem, &gBoot.edge->part, kSmemSsrReasonMss0, &off, &sz);
+    }
+    if (found != QcomSmemOk) {
+        QcomSmemPartition global = {};
+        if (!qcom_smem_partition(&gBoot.smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global)) {
+            found = qcom_smem_find(&gBoot.smem, &global, kSmemSsrReasonMss0, &off, &sz);
+        }
+    }
+    if (found != QcomSmemOk || !sz || (off & 3) || off >= gBoot.smem.size || sz > gBoot.smem.size - off) return;
+    size_t maxBytes = sz < cap - 1 ? sz : cap - 1;
+    size_t used = 0;
+    for (size_t i = 0; i < maxBytes; i += 4) {
+        uint32_t w = qcom_smem_read32(&gBoot.smem, off + static_cast<uint32_t>(i));
+        for (unsigned b = 0; b < 4 && used < maxBytes; ++b) {
+            uint8_t ch = static_cast<uint8_t>((w >> (8 * b)) & 0xffu);
+            if (!ch) { out[used] = 0; return; }
+            out[used++] = (ch >= 32 && ch < 127) ? static_cast<char>(ch) : '?';
+        }
+    }
+    out[used] = 0;
+}
+
+void publishDiag(bool readFatal) {
+    AstonX70Rmtfs *fs = gBoot.rmtfs;
+    char fatal[64] = {};
+    if (readFatal) readFatalReason(fatal, sizeof fatal);
+    char buf[128] = {};
+    snprintf(buf, sizeof buf, "ref=%x path=%s fatal=%s",
+             fs ? fs->last_refused : 0u,
+             (fs && fs->refused_path[0]) ? fs->refused_path : "-",
+             fatal[0] ? fatal : "-");
+    bool same = true;
+    for (size_t i = 0; i < sizeof buf; ++i) {
+        if (buf[i] != gBoot.lastDiag[i]) { same = false; break; }
+        if (!buf[i]) break;
+    }
+    if (same) return;
+    for (size_t i = 0; i < sizeof buf; ++i) {
+        gBoot.lastDiag[i] = buf[i];
+        if (!buf[i]) break;
+    }
+    aston_x70_publish_diag(buf);
+}
+
 void snapshotRuntime() {
     AstonX70Edge *e = gBoot.edge;
     AstonX70Rmtfs *fs = gBoot.rmtfs;
     if (!e || !fs) return;
     const AstonX70Status &st = e->link.control.status;
+    if (e->link.up) gBoot.lastLinkFlags |= 1u;
+    if (e->link.control.router.hello_received) gBoot.lastLinkFlags |= 2u;
+    if (gBoot.handoverReleased) gBoot.lastLinkFlags |= 4u;
+    if (e->link.control.router.remote_count > gBoot.maxRemote)
+        gBoot.maxRemote = e->link.control.router.remote_count;
     gBoot.words[7] = static_cast<int32_t>(e->slave);
-    gBoot.words[9] = static_cast<int32_t>((e->link.up ? 1u : 0u) |
-                                          (e->link.control.router.hello_received ? 2u : 0u) |
-                                          (gBoot.handoverReleased ? 4u : 0u));
-    gBoot.words[10] = static_cast<int32_t>(e->link.control.router.remote_count);
+    gBoot.words[9] = static_cast<int32_t>(gBoot.lastLinkFlags);
+    gBoot.words[10] = static_cast<int32_t>(gBoot.maxRemote);
     gBoot.words[11] = static_cast<int32_t>(fs->received);
     gBoot.words[12] = static_cast<int32_t>(fs->refused);
     gBoot.words[13] = static_cast<int32_t>(fs->read_sectors);
     gBoot.words[14] = static_cast<int32_t>(fs->written_sectors);
-    gBoot.words[15] = static_cast<int32_t>(fs->flush_refused);
+    gBoot.words[15] = static_cast<int32_t>(fs->sync_ok);
     gBoot.words[16] = static_cast<int32_t>(st.valid);
     gBoot.words[17] = static_cast<int32_t>(st.card_count | (st.card_state[0] << 8) | (st.card_state[1] << 16));
     gBoot.words[18] = static_cast<int32_t>(st.mode);
@@ -298,6 +376,7 @@ void snapshotRuntime() {
     gBoot.words[21] = static_cast<int32_t>((st.format.ul_protocol & 0xffu) | ((st.format.dl_protocol & 0xffu) << 8));
     gBoot.words[22] = static_cast<int32_t>(e->tx_bytes);
     flushWords();
+    if (fs->refused > 0) publishDiag(false);
 }
 
 void bootThread(void *, wait_result_t) {
@@ -480,12 +559,14 @@ void bootThread(void *, wait_result_t) {
         if (rc < 0) {
             gBoot.words[23] = rc;
             snapshotRuntime();
-            failStage(gBoot.edge->phase == AstonX70EdgeLive ? StLive : StReady, rc);
+            publishDiag(true);
+            failStage(gBoot.everLive ? StLive : StReady, rc);
             return;
         }
         if (gBoot.edge->phase == AstonX70EdgeLive) {
             if (!liveAt) {
                 liveAt = t;
+                gBoot.everLive = true;
                 setStage(StLive);
             }
             const bool haveCore = aston_x70_endpoint(&gBoot.edge->link.control, AstonX70Uim) ||
@@ -506,6 +587,7 @@ void bootThread(void *, wait_result_t) {
                 } else if (!gBoot.edge->link.control.pending && extraQuery >= AstonX70QueryCount) {
                     extraDone = true;
                     gBoot.words[23] = gBoot.edge->link.scan.result;
+                    publishDiag(false);
                     setStage(StSampled);
                 }
             }

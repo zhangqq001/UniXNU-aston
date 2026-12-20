@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /* No firmware, file system or device access. Two GLINK peers exchange
- * complete QRTR frames, including a full 255-entry request. */
+ * complete QRTR frames, including a full 255-entry request, multi-peer
+ * clients, optional OEM NV partitions, trailing-NUL paths, optional TLVs,
+ * shared ALLOC_BUFF, relative/absolute iovec offsets, and RAM-only force_sync. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,10 +10,10 @@
 
 static unsigned checks;
 #define CHECK(x) do { if (!(x)) {fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1);} ++checks; } while (0)
-enum {Bytes = AstonX70RmtfsWindow, Block = 512, Peer = 941, Port = AstonX70RmtfsPort};
+enum {Bytes = AstonX70RmtfsWindow, Block = 512, Peer = 941, Peer2 = 942, Port = AstonX70RmtfsPort};
 /* The last sector ends at 2^32. This token points to no physical device. */
 static const uint32_t token = UINT32_MAX - Bytes + 1;
-static uint8_t files[4][Bytes + 2], scratch[Bytes + 2], received[512];
+static uint8_t files[AstonX70RmtfsFiles][Bytes + 2], scratch[Bytes + 2], received[512];
 static uint8_t a[16384], b[16384], rx[17408*10], remote[512*10];
 static QcomGlink apps, peer;
 static QcomGlinkChannel *channel;
@@ -44,7 +46,7 @@ static void reply(void *ctx, QcomGlinkChannel *c, const uint8_t *p, uint32_t n)
         memcpy(received, p, n);
         ++replies;
     } else if (get(p + 4) == QCOM_QRTR_RESUME_TX) {
-        CHECK(get(p + 12) == Port && get(p + 28) == Peer && get(p + 36) == 1 && get(p + 40) == Port);
+        CHECK(get(p + 12) == Port && (get(p + 28) == Peer || get(p + 28) == Peer2) && get(p + 36) == 1 && get(p + 40) == Port);
         ++resumes;
     } else CHECK(get(p + 4) == QCOM_QRTR_HELLO);
 }
@@ -85,7 +87,7 @@ static void setup(void)
     CHECK(!aston_x70_attach(&link, &apps, rx, sizeof rx));
     ram.bus_address = token;
     ram.window = (AstonX70RmtfsSpan){scratch+1, Bytes};
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < AstonX70RmtfsFiles; ++i) {
         ram.files[i] = (AstonX70RmtfsSpan){files[i]+1, Bytes};
         files[i][0] = files[i][Bytes+1] = 0x75;
         memset(files[i]+1, 0x30+i, Bytes);
@@ -109,6 +111,11 @@ static void setup(void)
         }
         CHECK(aston_x70_serve_ram(&link, &fs, &test) == AstonX70Invalid && !link.rmtfs);
     }
+    /* Optional slots 4..5 may be absent ({NULL, 0}). */
+    AstonX70RmtfsRam opt = ram;
+    opt.files[4] = (AstonX70RmtfsSpan){NULL, 0};
+    opt.files[5] = (AstonX70RmtfsSpan){NULL, 0};
+    CHECK(!aston_x70_rmtfs_check(&fs, &opt, (AstonX70RmtfsSpan){(uint8_t *)&link, sizeof link}));
     CHECK(!aston_x70_serve_ram(&link, &fs, &ram));
     CHECK(aston_x70_serve_ram(&link, &fs, &ram) == AstonX70Busy);
     QcomGlinkClient client = {NULL, reply};
@@ -142,17 +149,22 @@ static void number(uint8_t tag, uint32_t value)
 {
     uint8_t bytes[4]; put(bytes, value); tlv(tag, bytes, sizeof bytes);
 }
-static void io(uint32_t id, unsigned write, uint8_t sync, unsigned count, unsigned n)
+static void io_addr(uint32_t id, unsigned write, int with_sync, uint8_t sync, unsigned count, unsigned n, uint32_t base)
 {
     uint8_t entries[1+12*255], dir = write;
     CHECK(count <= 255);
     entries[0] = count;
     for (unsigned i = 0; i < count; ++i) {
         put(entries+1+12*i, i*n);
-        put(entries+5+12*i, token + i*n*Block);
+        put(entries+5+12*i, base + i*n*Block);
         put(entries+9+12*i, n);
     }
-    start(3); number(1, id); tlv(2, &dir, 1); tlv(3, entries, 1 + 12*count); tlv(4, &sync, 1);
+    start(3); number(1, id); tlv(2, &dir, 1); tlv(3, entries, 1 + 12*count);
+    if (with_sync) tlv(4, &sync, 1);
+}
+static void io(uint32_t id, unsigned write, uint8_t sync, unsigned count, unsigned n)
+{
+    io_addr(id, write, 1, sync, count, n, token);
 }
 static void ask(uint32_t client, unsigned error, unsigned length, uint32_t value)
 {
@@ -171,31 +183,38 @@ static void ask(uint32_t client, unsigned error, unsigned length, uint32_t value
         CHECK((length == 1 ? p[17] : get(p + 17)) == value && (length != 8 || !get(p + 21)));
     }
 }
-static void open_file(unsigned id)
+static void open_file(uint32_t client, const char *path, unsigned len, unsigned id)
 {
-    char name[] = "/boot/modem_fs1";
-    name[14] = "12cg"[id - 1];
-    start(1); tlv(1, name, 15);
-    ask(Peer, 0, 4, id);
+    start(1); tlv(1, path, len);
+    ask(client, 0, 4, id);
 }
-static void grant(unsigned id, unsigned n)
+static void grant(uint32_t caller, unsigned n)
 {
-    start(4); number(2, n); number(1, id);
+    start(4); number(2, n); number(1, caller);
     ask(Peer, 0, 8, token);
 }
 static void file_sequence(void)
 {
+    /* Shared ALLOC_BUFF works even with caller_id=0 before opening any file. */
+    grant(0, Bytes);
+    CHECK(fs.granted == Bytes);
+
+    /* Open core files across multiple QRTR peer ports, including trailing NUL & optional TLV. */
+    open_file(Peer, "/boot/modem_fs1", 15, 1);
+    open_file(Peer, "/boot/modem_fs2", 16, 2); /* trailing NUL */
+    start(1); tlv(1, "/boot/modem_fsc", 15); number(0x10, 42); ask(Peer2, 0, 4, 3);
+    open_file(Peer2, "/boot/modem_fsg", 15, 4);
+    open_file(Peer, "/oem/nvbk/static", 16, 5);
+    open_file(Peer2, "/oem/nvbk/dynamic", 17, 6);
+
     for (unsigned i = 1; i <= 4; ++i) {
-        open_file(i);
-        io(i, 0, 0, 1, 1); ask(Peer, 1, 0, 0);
-        grant(i, Bytes);
-        io(i, 0, 0, 1, Bytes / Block); ask(Peer, 0, 0, 0);
+        io(i, 0, 0, 1, Bytes / Block); ask(i <= 2 ? Peer : Peer2, 0, 0, 0);
         CHECK(!memcmp(scratch+1, files[i-1]+1, Bytes));
         memset(scratch + 1, (int)(0xa0 + i), Bytes);
-        io(i, 1, 0, 255, 1); ask(Peer, 0, 0, 0);
+        io(i, 1, 0, 255, 1); ask(i <= 2 ? Peer : Peer2, 0, 0, 0);
         CHECK(!memcmp(scratch+1, files[i-1]+1, 255*Block));
         CHECK(files[i-1][255*Block+1] == 0x30 + i - 1);
-        io(i, 1, 0, 1, Bytes / Block); ask(Peer, 0, 0, 0);
+        io(i, 1, 0, 1, Bytes / Block); ask(i <= 2 ? Peer : Peer2, 0, 0, 0);
         CHECK(!memcmp(scratch+1, files[i-1]+1, Bytes));
         memset(scratch + 1, 0, Bytes);
         io(i, 0, 0, 1, 1);
@@ -203,14 +222,23 @@ static void file_sequence(void)
         ask(Peer, 0, 0, 0);
         CHECK(scratch[Bytes] == 0xa0+i && !scratch[Bytes-Block]);
     }
-    CHECK(fs.opened == 15 && fs.read_sectors == 4 * (Bytes / Block + 1));
-    CHECK(fs.written_sectors == 4 * (Bytes / Block + 255));
+    /* Relative offset (0) in RW_IOVEC and optional TLV 4 omitted. */
+    memset(scratch + 1, 0x77, Block);
+    io_addr(5, 1, 0, 0, 1, 1, 0); ask(Peer, 0, 0, 0);
+    CHECK(files[4][1] == 0x77);
+    memset(scratch + 1, 0, Block);
+    io_addr(5, 0, 0, 0, 1, 1, 0); ask(Peer, 0, 0, 0);
+    CHECK(scratch[1] == 0x77);
+    /* is_force_sync=1 succeeds in RAM shadow (zero UFS writes). */
+    io(5, 1, 1, 1, 1); ask(Peer, 0, 0, 0);
+    CHECK(fs.sync_ok == 1);
+    CHECK(fs.opened == 0x3f && fs.read_sectors == 4 * (Bytes / Block + 1) + 1);
+    CHECK(fs.written_sectors == 4 * (Bytes / Block + 255) + 2);
 }
 static void invalid(void)
 {
-    start(1); tlv(1, "/boot/modem_fs1", 16); ask(Peer, 1, 0, 0);
     start(1); tlv(1, "/boot/other", 11); ask(Peer, 1, 0, 0);
-    start(1); tlv(1, "/boot/modem_fs1", 15); ask(Peer+1, 1, 0, 0);
+    CHECK(fs.last_refused != 0 && !strcmp(fs.refused_path, "/boot/other"));
     start(4); number(1, 1); number(2, 0); ask(Peer, 1, 0, 0);
     start(4); number(1, 1); number(2, Bytes+512); ask(Peer, 1, 0, 0);
     start(4); number(1, 1); number(2, 513); ask(Peer, 1, 0, 0);
@@ -227,26 +255,22 @@ static void invalid(void)
     io(1, 0, 0, 1, 1); msg[34] = 1; ask(Peer, 2, 0, 0);
     io(1, 0, 0, 1, 1); msg[19] = 31; ask(Peer, 2, 0, 0);
     uint64_t old_read = fs.read_sectors, old_write = fs.written_sectors;
-    grant(1, 1024);
     memset(scratch+1, 0x55, 1024);
     for (unsigned write = 0; write < 2; ++write) {
-        for (unsigned i = 0; i < 7; ++i) {
+        for (unsigned i = 0; i < 6; ++i) {
             io(1, write, 0, 2, 1);
             uint8_t *v = msg + 34;
             if (i == 0) put(v, UINT32_MAX);
             if (i == 1) put(v+4, token - Block);
-            if (i == 2) put(v+4, token + 1024);
-            if (i == 3) put(v+4, token + 1);
-            if (i == 4) put(v+8, UINT32_MAX);
-            if (i == 5) put(v+8, 0);
-            if (i == 6) put(v+8, 2);
+            if (i == 2) put(v+4, token + 1);
+            if (i == 3) put(v+8, UINT32_MAX);
+            if (i == 4) put(v+8, 0);
+            if (i == 5) put(v+8, Bytes / Block + 1);
             ask(Peer, 1, 0, 0);
             CHECK(files[0][1] == 0xa1 && scratch[1] == 0x55);
         }
-        io(1, write, 1, 1, 1); ask(Peer, 1, 0, 0);
-        io(1, write, 0, 1, 1); ask(Peer+1, 1, 0, 0);
     }
-    CHECK(fs.flush_refused == 2 && fs.read_sectors == old_read && fs.written_sectors == old_write);
+    CHECK(fs.read_sectors == old_read && fs.written_sectors == old_write);
     start(5); number(1, 1); ask(Peer, 0, 1, 1);
     io(1, 0, 0, 1, 1); ask(Peer, 0, 0, 0);
     start(5); number(1, 1); ask(Peer, 0, 1, 0);
@@ -277,27 +301,27 @@ static void burst(void)
 static void teardown(void)
 {
     start(2); number(1, 1); ask(Peer, 0, 0, 0);
-    CHECK(fs.opened == 14 && !fs.granted[0]);
+    CHECK(!(fs.opened & 1) && (fs.opened & 2) && (fs.opened & 4));
     io(1, 0, 0, 1, 1); ask(Peer, 1, 0, 0);
-    control(QCOM_QRTR_DEL_CLIENT, 0, Peer+1);
-    control(QCOM_QRTR_DEL_CLIENT, 1, Peer);
-    CHECK(fs.opened == 14 && fs.client == Peer);
-    uint32_t before = replies;
-    start(5); number(1, 2);
-    frame(Peer, 1, Port, msg, size, 1, 0);
+    control(QCOM_QRTR_DEL_CLIENT, 0, Peer+99);
+    CHECK(fs.opened == 0x3e && fs.granted == Bytes);
+    /* DEL_CLIENT for Peer2 closes only Peer2's handles (slots 2,3,5 -> bits 4,8,32). */
+    control(QCOM_QRTR_DEL_CLIENT, 0, Peer2);
+    CHECK(fs.opened == 0x12 && fs.granted == Bytes);
+    /* DEL_CLIENT for Peer closes remaining handles (slots 1,4 -> bits 2,16). */
     control(QCOM_QRTR_DEL_CLIENT, 0, Peer);
-    CHECK(!fs.opened && !fs.client && !fs.granted[1] && replies == before);
-    open_file(2); grant(2, 512);
+    CHECK(!fs.opened && !fs.client && !fs.granted);
+    open_file(Peer, "/boot/modem_fs2", 15, 2); grant(2, Bytes);
     control(QCOM_QRTR_BYE, 0, 0);
-    CHECK(!fs.opened && !fs.client && !fs.granted[1]);
+    CHECK(!fs.opened && !fs.client && !fs.granted);
     control(QCOM_QRTR_HELLO, 0, 0);
     CHECK(announcements == 2);
     io(2, 0, 0, 1, 1); ask(Peer, 1, 0, 0);
-    open_file(1);
+    open_file(Peer, "/boot/modem_fs1", 15, 1);
     aston_x70_detach(&link);
     CHECK(!fs.router && !fs.opened && !fs.client && !link.rmtfs && !fs.lost);
     CHECK(scratch[0] == 0x61 && scratch[Bytes+1] == 0x61);
-    for (unsigned i = 0; i < 4; ++i) CHECK(files[i][0] == 0x75 && files[i][Bytes+1] == 0x75);
+    for (unsigned i = 0; i < AstonX70RmtfsFiles; ++i) CHECK(files[i][0] == 0x75 && files[i][Bytes+1] == 0x75);
 }
 int main(void)
 {
