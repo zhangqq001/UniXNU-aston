@@ -50,7 +50,6 @@ constexpr uint64_t kScmSize = 0x1000;
 constexpr uint64_t kRmtfsPa = AstonX70PoolBase + 0x80000;
 constexpr uint64_t kRmtfsSize = AstonX70RmtfsWindow;
 constexpr uint64_t kMaxNvBytes = 16u * 1024 * 1024;
-constexpr uint32_t kEvSmp2p = 1u, kEvGlink = 2u;
 
 struct Window {
     IOMemoryMap *map;
