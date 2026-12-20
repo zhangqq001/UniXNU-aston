@@ -30,6 +30,10 @@ static int enqueue(void *context, const uint8_t *packet, uint32_t length)
 static void down(AstonX70Link *l)
 {
     if (l->up) ++l->resets;
+    if (l->rmtfs) {
+        aston_x70_rmtfs_reset(l->rmtfs, 0);
+        l->rmtfs->router = 0;
+    }
     l->head = l->count = l->up = 0;
     l->scan = (AstonX70Scan){.result = AstonX70Changed};
     aston_x70_close(&l->control);
@@ -63,6 +67,18 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
     if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) ++l->locator_answered;
 }
 
+static int fifo_conflict(const QcomGlink *g, AstonX70Rmtfs *fs, const AstonX70RmtfsRam *ram)
+{
+    const QcomGlinkFifo *fifo[] = {&g->tx, &g->rx};
+    for (unsigned i = 0; i < 2; ++i) {
+        const QcomGlinkFifo *f = fifo[i];
+        if (!f->data && !f->length) continue;
+        if (aston_x70_rmtfs_check(fs, ram, (AstonX70RmtfsSpan){(uint8_t *)(uintptr_t)f->data, f->length}))
+            return 1;
+    }
+    return 0;
+}
+
 static void state(void *context, QcomGlinkChannel *channel, int up)
 {
     AstonX70Link *l = context;
@@ -72,7 +88,9 @@ static void state(void *context, QcomGlinkChannel *channel, int up)
         const uint16_t last = l->control.transaction;
         if (aston_x70_open(&l->control, enqueue, l, AstonX70ClientPort) ||
             qcom_qrtr_add_service(&l->control.router, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE,
-                                  AstonX70LocatorPort, locator, l)) {down(l); return;}
+                                  AstonX70LocatorPort, locator, l) ||
+            (l->rmtfs && (fifo_conflict(l->glink, l->rmtfs, &l->ram) ||
+                          aston_x70_rmtfs_bind(l->rmtfs, &l->control.router, &l->ram)))) {down(l); return;}
         l->control.transaction = last;
         l->up = 1;
     }
@@ -82,8 +100,26 @@ static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *dat
 {
     AstonX70Link *l = context;
     if (channel != l->channel || !l->up) return;
+    QcomQrtrFrame f = {0};
+    if (l->rmtfs && !qcom_qrtr_decode(data, length, 1, &f) && f.type == QCOM_QRTR_DATA &&
+        f.dst_port == AstonX70RmtfsPort && l->count + 1u + !!f.confirm > AstonX70Queue) {
+        ++l->refused;
+        return; /* No transfer if the reply and requested credit cannot be queued. */
+    }
     if (aston_x70_feed(&l->control, data, length)) {++l->bad; return;}
+    if (l->rmtfs && f.type == QCOM_QRTR_DEL_CLIENT && f.size == 20 && word(f.data + 4) == AstonX70ModemNode) {
+        uint32_t client = word(f.data + 8);
+        if (client && client < QCOM_QRTR_PORT_CTRL) {
+            aston_x70_rmtfs_reset(l->rmtfs, client);
+            for (unsigned i = 0; i < l->count; ++i) {
+                unsigned at = (l->head + i) % AstonX70Queue;
+                const uint8_t *p = l->tx[at].bytes;
+                if (word(p + 12) == AstonX70RmtfsPort && word(p + 28) == client) l->tx[at].length = 0;
+            }
+        }
+    }
     if (!l->control.router.hello_received) {
+        if (l->rmtfs) aston_x70_rmtfs_reset(l->rmtfs, 0);
         l->head = l->count = 0;
         l->scan = (AstonX70Scan){.result = AstonX70Changed};
         ++l->resets;
@@ -101,6 +137,21 @@ int aston_x70_attach(AstonX70Link *l, QcomGlink *glink, uint8_t *storage, size_t
     l->glink = glink;
     l->channel = qcom_glink_channel(glink, "IPCRTR", AstonX70IntentBytes, AstonX70Intents, storage, &client, l, 0);
     if (!l->channel) {l->glink = 0; return AstonX70Transport;}
+    return AstonX70Ok;
+}
+
+int aston_x70_serve_ram(AstonX70Link *l, AstonX70Rmtfs *fs, const AstonX70RmtfsRam *ram)
+{
+    if (!l || !l->channel || !l->glink || !fs || !ram) return AstonX70Invalid;
+    if (l->up || l->rmtfs) return AstonX70Busy;
+    if (fifo_conflict(l->glink, fs, ram) ||
+        aston_x70_rmtfs_check(fs, ram, (AstonX70RmtfsSpan){(uint8_t *)l, sizeof *l}) ||
+        aston_x70_rmtfs_check(fs, ram, (AstonX70RmtfsSpan){(uint8_t *)l->glink, sizeof *l->glink}) ||
+        aston_x70_rmtfs_check(fs, ram, (AstonX70RmtfsSpan){l->channel->storage, AstonX70Intents * AstonX70IntentBytes}))
+        return AstonX70Invalid;
+    l->ram = *ram;
+    *fs = (AstonX70Rmtfs){0};
+    l->rmtfs = fs;
     return AstonX70Ok;
 }
 
@@ -168,7 +219,7 @@ int aston_x70_pump(AstonX70Link *l, uint64_t now_ms)
     if (l->scan.active) scan_step(l, now_ms);
     while (l->count) {
         const uint16_t txn = l->tx[l->head].query_txn;
-        if (!txn || (l->control.pending && txn == l->control.transaction)) {
+        if (l->tx[l->head].length && (!txn || (l->control.pending && txn == l->control.transaction))) {
             int rc = qcom_glink_send(l->glink, l->channel, l->tx[l->head].bytes, l->tx[l->head].length);
             if (rc == QcomGlinkAgain) return AstonX70Waiting;
             if (rc) {down(l); return AstonX70Transport;}
@@ -194,4 +245,6 @@ void aston_x70_detach(AstonX70Link *l)
     }
     l->channel = 0;
     l->glink = 0;
+    l->rmtfs = 0;
+    l->ram = (AstonX70RmtfsRam){0};
 }
