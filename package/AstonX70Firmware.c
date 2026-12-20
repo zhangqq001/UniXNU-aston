@@ -61,6 +61,54 @@ int aston_x70_layout(unsigned which, QcomMdtImage *img, uint64_t bytes, QcomMdtR
     return QcomMdtOk;
 }
 
+static void clear_bytes(uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
+
+int aston_x70_prepare(unsigned which, QcomMdtImage *img, uint64_t bytes, QcomMdtRead read, void *ctx,
+                      const AstonX70Ram *ram, AstonX70Layout *layout)
+{
+    if (!layout) return QcomMdtReadError;
+    *layout = (AstonX70Layout){0};
+    if (!ram || !ram->image || !ram->metadata || !img || !read) return QcomMdtReadError;
+    AstonX70Layout plan;
+    int rc = aston_x70_layout(which, img, bytes, read, ctx, &plan);
+    if (rc) return rc;
+    if (ram->capacity < plan.span || ram->metadata_capacity < plan.metadata) return QcomMdtTooSmall;
+    if ((uintptr_t)ram->image > UINTPTR_MAX - plan.span || (uintptr_t)ram->metadata > UINTPTR_MAX - plan.metadata ||
+        overlap((uintptr_t)ram->image, plan.span, (uintptr_t)ram->metadata, plan.metadata)) return QcomMdtOutside;
+
+    /* A 16 KiB page rounding here could touch GPU ZAP after the IPA area.
+     * Clear only this image's span, including BSS and all inter-segment holes. */
+    clear_bytes(ram->image, plan.span);
+    rc = qcom_mdt_metadata(img, read, ctx, ram->metadata, plan.metadata);
+    if (rc) goto failed;
+    const AstonX70Region *r = &aston_x70_regions[which];
+    for (unsigned i = 0; i < img->count; ++i) {
+        const QcomMdtSegment *s = &img->segment[i];
+        if (!s->load || !s->file_size) continue;
+        uint64_t at = 0;
+        rc = qcom_mdt_place(img, i, r->base, plan.span, &at);
+        if (rc) goto failed;
+        for (uint64_t done = 0; done < s->file_size;) {
+            uint64_t left = s->file_size - done;
+            size_t step = left > 65536 ? 65536 : (size_t)left;
+            if (read(ctx, s->file_offset + done, ram->image + at + done, step)) {
+                rc = QcomMdtReadError;
+                goto failed;
+            }
+            done += step;
+        }
+    }
+    *layout = plan;
+    return QcomMdtOk;
+failed:
+    clear_bytes(ram->metadata, plan.metadata);
+    clear_bytes(ram->image, plan.span);
+    return rc;
+}
+
 int aston_x70_survey(const QcomSmem *smem, AstonX70Survey *survey)
 {
     if (!smem || !smem->base || !survey) return QcomSmemBadPartition;

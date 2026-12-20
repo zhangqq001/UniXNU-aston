@@ -116,6 +116,8 @@ static void test_router(void)
         CHECK(aston_x70_poll(&l, 5002) == 0);
     }
     CHECK(l.router.remote_count == 54 && l.status.valid == 7);
+    CHECK(aston_x70_query(&l, 0, 5003) == AstonX70Waiting);
+    CHECK(aston_x70_poll(&l, 8003) == AstonX70Timeout && l.status.valid == 6);
     CHECK(!aston_x70_feed(&l, b, ctrl(b, 5, 11, 1, 10)));
     CHECK(l.status.valid == 0 && l.status.card_count == 0 && l.status.packet_status == 0);
     CHECK(!aston_x70_feed(&l, b, ctrl(b, 4, 11, 1, 10)));
@@ -186,6 +188,54 @@ static int header(void *ctx, uint64_t at, void *to, size_t len)
     memcpy(to, (uint8_t *)ctx + at, len);
     return 0;
 }
+typedef struct {uint8_t *head; uint64_t fail_at;} ReadTest;
+static int fake_image(void *ctx, uint64_t at, void *to, size_t len)
+{
+    ReadTest *test = ctx;
+    if (at < 180) return header(test->head, at, to, len);
+    if (len > 65536 || at == test->fail_at) return -1;
+    memset(to, (int)(at >> 12), len);
+    return 0;
+}
+static int all_bytes(const uint8_t *p, size_t n, uint8_t val)
+{
+    for (size_t i = 0; i < n; ++i) if (p[i] != val) return 0;
+    return 1;
+}
+static void test_prepare(uint8_t *h)
+{
+    static uint8_t result[0xc000], metadata[0x1000];
+    uint8_t *a = h + 84, *b = h + 116;
+    put32(a + 12, 0); put32(b + 12, 0x8000);
+    put32(a + 24, QCOM_MDT_RELOCATABLE); put32(b + 24, QCOM_MDT_RELOCATABLE);
+    ReadTest src = {h, 0};
+    AstonX70Ram ram = {result + 32, metadata + 32, 0x9000, 436};
+    QcomMdtImage img;
+    AstonX70Layout out;
+    memset(result, 0x55, sizeof result); memset(metadata, 0x66, sizeof metadata);
+    CHECK(!aston_x70_prepare(2, &img, 0x3100, fake_image, &src, &ram, &out));
+    CHECK(out.metadata == 436 && out.span == 0x9000 && out.file_bytes == 0x600);
+    CHECK(!memcmp(ram.metadata, h, 180) && all_bytes(ram.metadata + 180, 256, 3));
+    CHECK(all_bytes(ram.image, 512, 1) && all_bytes(ram.image + 512, 0x8000 - 512, 0));
+    CHECK(all_bytes(ram.image + 0x8000, 1024, 2) && all_bytes(ram.image + 0x8400, 0xc00, 0));
+    CHECK(all_bytes(result, 32, 0x55) && all_bytes(ram.image + 0x9000, sizeof result - 32 - 0x9000, 0x55));
+    CHECK(all_bytes(metadata, 32, 0x66) && all_bytes(ram.metadata + 436, sizeof metadata - 32 - 436, 0x66));
+    --ram.capacity;
+    CHECK(aston_x70_prepare(2, &img, 0x3100, fake_image, &src, &ram, &out) == QcomMdtTooSmall && !out.span);
+    ++ram.capacity; --ram.metadata_capacity;
+    CHECK(aston_x70_prepare(2, &img, 0x3100, fake_image, &src, &ram, &out) == QcomMdtTooSmall);
+    ++ram.metadata_capacity; ram.metadata = ram.image + 0x8fff;
+    CHECK(aston_x70_prepare(2, &img, 0x3100, fake_image, &src, &ram, &out) == QcomMdtOutside);
+    ram.metadata = metadata + 32;
+    CHECK(ram.image[0] == 1 && ram.image[0x8000] == 2);
+    for (unsigned i = 1; i <= 3; ++i) {
+        src.fail_at = 4096 * i;
+        memset(ram.image, 0xaa, ram.capacity); memset(ram.metadata, 0xbb, ram.metadata_capacity);
+        CHECK(aston_x70_prepare(2, &img, 0x3100, fake_image, &src, &ram, &out) == QcomMdtReadError);
+        CHECK(!out.span && !out.file_bytes && all_bytes(ram.image, ram.capacity, 0) && all_bytes(ram.metadata, 436, 0));
+        CHECK(ram.image[0x9000] == 0x55 && ram.metadata[436] == 0x66);
+    }
+}
 static void test_firmware(void)
 {
     uint8_t h[180] = {0x7f,'E','L','F',1,1,1};
@@ -215,15 +265,75 @@ static void test_firmware(void)
         put32(b + 4, 8192);
     }
     CHECK(aston_x70_layout(3, &img, 0x3100, header, h, &layout) == QcomMdtOutside);
+    test_prepare(h);
+}
+
+/* Jam the sender while the receiver is processing a complete frame. The
+ * peer cannot recycle its buffer until a later poll actually emits RX_DONE. */
+static void test_credit(unsigned reuse)
+{
+    QcomGlink g;
+    uint8_t tx[128] = {0}, rx[128] = {0}, storage[32] = {0};
+    uint32_t th = 0, tt = 0, rh = 0, rt = 0;
+    QcomGlinkFifo out = {&th, &tt, tx, sizeof tx}, in = {&rh, &rt, rx, sizeof rx};
+    qcom_glink_init(&g, out, in, NULL, NULL);
+    g.features = reuse;
+    g.version_sent = g.version_agreed = 1;
+    QcomGlinkClient client = {0};
+    QcomGlinkChannel *c = qcom_glink_channel(&g, "IPCRTR", sizeof storage, 1, storage, &client, NULL, 1);
+    CHECK(c);
+    c->remote_open = c->up = c->open_sent = c->open_acked = c->local[0].advertised = 1;
+    c->rcid = 3;
+    th = 104;
+    put32(rx, QCOM_GLINK_TX_DATA | 3u << 16); put32(rx + 4, 1);
+    put32(rx + 8, 4); put32(rx + 16, 0xaabbccdd);
+    rh = 24;
+    CHECK(qcom_glink_poll(&g) == 1 && g.rx_data == 1 && read32(storage) == 0xaabbccdd);
+    CHECK(c->local[0].busy && c->local[0].advertised && th == 112 && tx[104] == QCOM_GLINK_READ_NOTIF);
+    /* An early reuse must not be delivered while its ACK is pending. */
+    memcpy(rx + 24, rx, 24); rx[40] = 0; rh = 48;
+    CHECK(qcom_glink_poll(&g) == 1 && g.rx_data == 1 && g.dropped == 1 && read32(storage) == 0xaabbccdd);
+    tt = th;
+    uint32_t ack = th;
+    CHECK(qcom_glink_poll(&g) == 0 && !c->local[0].busy && c->local[0].advertised);
+    CHECK(tx[ack] == (reuse ? QCOM_GLINK_RX_DONE_W_REUSE : QCOM_GLINK_RX_DONE) && read32(tx + ack + 4) == 1);
+    CHECK(th == (reuse ? 0u : 16u) && (reuse || tx[0] == QCOM_GLINK_INTENT));
+    uint32_t before = th;
+    CHECK(!qcom_glink_poll(&g) && th == before && g.rx_data == 1);
+    /* Interrupted and inconsistent fragments must never become short QMI messages. */
+    rt = 0; rh = 48;
+    put32(rx + 12, 4); rx[24] = QCOM_GLINK_TX_DATA_CONT;
+    CHECK(qcom_glink_poll(&g) == 2 && g.rx_data == 2 && read32(storage + 4) == 0xaabbcc00);
+    rt = 0; put32(rx + 12, 5);
+    CHECK(qcom_glink_poll(&g) == 2 && g.rx_data == 2 && !c->local[0].busy);
+    rt = 24;
+    CHECK(qcom_glink_poll(&g) == 1 && g.rx_data == 2 && !c->local[0].busy);
+    /* One remote credit per ID, even when there is a free slot before it. */
+    c->remote[7].valid = c->remote[7].busy = 1;
+    c->remote[7].size = 64; c->remote[7].id = 55;
+    rt = 0; rh = 16; put32(rx, QCOM_GLINK_INTENT | 3u << 16); put32(rx + 4, 1);
+    put32(rx + 8, 128); put32(rx + 12, 55);
+    CHECK(qcom_glink_poll(&g) == 1 && c->remote[7].busy && !c->remote[0].valid && c->remote[7].size == 64);
+    rt = 0; c->remote[7].busy = 0;
+    CHECK(qcom_glink_poll(&g) == 1 && !c->remote[0].valid && c->remote[7].size == 128);
+    for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k) {
+        c->remote[k].valid = c->remote[k].busy = 1;
+        c->remote[k].size = 128; c->remote[k].id = k + 1;
+    }
+    rt = 0; put32(rx + 8, 4096);
+    CHECK(qcom_glink_poll(&g) == 1);
+    for (unsigned k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; ++k)
+        CHECK(c->remote[k].busy && c->remote[k].id == k + 1 && c->remote[k].size == 128);
+    CHECK(qcom_glink_send(&g, c, rx, UINT32_MAX) == QcomGlinkTooBig);
 }
 
 static uint8_t peer_last[512];
-static unsigned peer_received;
+static unsigned peer_received, peer_length;
 static void peer_rx(void *ctx, QcomGlinkChannel *c, const uint8_t *p, uint32_t n)
 {
     (void)ctx; (void)c;
     CHECK(n >= 32 && n <= sizeof peer_last);
-    memcpy(peer_last, p, n); ++peer_received;
+    memcpy(peer_last, p, n); peer_length = n; ++peer_received;
 }
 static void cycle(AstonX70Link *l, QcomGlink *peer, uint64_t now)
 {
@@ -253,22 +363,99 @@ static void test_link(void)
     CHECK(!qcom_glink_send(&peer, pc, p, ctrl(p, 2, 0, 0, 0)));
     CHECK(!qcom_glink_send(&peer, pc, p, ctrl(p, 4, 11, 1, 90)));
     cycle(&l, &peer, 20);
+    CHECK(peer_received == 2 && read32(peer_last + 4) == QCOM_QRTR_NEW_SERVER &&
+          read32(peer_last + 36) == 64 && read32(peer_last + 40) == 0x101 &&
+          read32(peer_last + 44) == 1 && read32(peer_last + 48) == AstonX70LocatorPort);
+    /* Query for the domain in modemr.jsn. */
+    uint8_t ask[] = {0,7,0,0x21,0,18,0,1,15,0,'g','p','s','/','g','p','s','_','s','e','r','v','i','c','e'};
+    CHECK(!qcom_glink_send(&peer, pc, p, frame(p, 1, 94, AstonX70LocatorPort, ask, sizeof ask)));
+    cycle(&l, &peer, 20);
+    CHECK(peer_received == 3 && read32(peer_last + 4) == QCOM_QRTR_DATA &&
+          read32(peer_last + 12) == AstonX70LocatorPort && read32(peer_last + 28) == 94);
+    QcomQmiMessage answer;
+    CHECK(!qcom_qmi_parse(peer_last + 32, read32(peer_last + 20), &answer) && answer.type == 2 &&
+          answer.message == 0x21 && answer.transaction == 7);
+    uint32_t size;
+    const uint8_t *domain = qcom_qmi_tlv(&answer, 0x12, &size);
+    CHECK(domain && size == 28 && domain[0] == 1 && domain[1] == 17 &&
+          !memcmp(domain + 2, "msm/modem/root_pd", 17) && read32(domain + 19) == 180);
+    ask[8] = 16;
+    CHECK(!qcom_glink_send(&peer, pc, p, frame(p, 1, 94, AstonX70LocatorPort, ask, sizeof ask)));
+    cycle(&l, &peer, 20);
+    CHECK(peer_received == 3 && l.locator_received == 2 && l.locator_answered == 1);
     CHECK(aston_x70_query(&l.control, 0, 21) == AstonX70Waiting);
     cycle(&l, &peer, 22);
-    CHECK(peer_received == 2 && read32(peer_last + 28) == 90 && peer_last[35] == 0x2f);
+    CHECK(peer_received == 4 && read32(peer_last + 28) == 90 && peer_last[35] == 0x2f);
     unsigned n = response(data, 0, l.control.transaction);
     n = frame(p, 1, 90, 0x4000, data, n);
     put32(p + 16, 1);
     CHECK(!qcom_glink_send(&peer, pc, p, n));
     cycle(&l, &peer, 23);
     CHECK(l.control.status.valid == 1 && l.control.status.card_count == 2);
-    CHECK(peer_received == 3 && read32(peer_last + 4) == QCOM_QRTR_RESUME_TX);
+    CHECK(peer_received == 5 && read32(peer_last + 4) == QCOM_QRTR_RESUME_TX);
+    CHECK(peer_length == 52 && read32(peer_last + 8) == 1 && read32(peer_last + 12) == 0x4000);
+    CHECK(!read32(peer_last + 16) && read32(peer_last + 20) == 20);
+    CHECK(!read32(peer_last + 24) && read32(peer_last + 28) == 90);
+    CHECK(read32(peer_last + 32) == 7 && read32(peer_last + 36) == 1 && read32(peer_last + 40) == 0x4000);
+    CHECK(!read32(peer_last + 44) && !read32(peer_last + 48));
+    uint8_t resume[20] = {7,0,0,0, 0,0,0,0, 90};
+    n = frame(p, 7, 90, 0x4000, resume, 20);
+    CHECK(!aston_x70_feed(&l.control, p, n));
+    CHECK(aston_x70_feed(&l.control, p, n + 1) == AstonX70Invalid);
+    p[40] = 91;
+    CHECK(aston_x70_feed(&l.control, p, n) == AstonX70Invalid);
     CHECK(aston_x70_query(&l.control, 0, 24) == AstonX70Waiting);
+    n = response(data, 0, l.control.transaction);
+    n = frame(p, 1, 90, 0x4000, data, n);
+    CHECK(!qcom_glink_send(&peer, pc, p, n));
     cycle(&l, &peer, 3024);
-    CHECK(l.control.result == AstonX70Timeout && !l.count && peer_received == 3);
+    CHECK(l.control.result == AstonX70Timeout && !l.count && peer_received == 5 && !l.control.status.valid);
+    /* An explicit sweep can start before the NAS and WDS ports appear. */
+    CHECK(aston_x70_sample(&l, 3030) == AstonX70Waiting);
+    CHECK(aston_x70_sample(&l, 3030) == AstonX70Busy);
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i) CHECK(!qcom_glink_send(&peer, pc, p, ctrl(p, 4, aston_x70_service(i), 1, 90 + i)));
+        cycle(&l, &peer, 3031 + i * 2);
+        CHECK(peer_received == 6 + i && read32(peer_last + 28) == 90 + i && peer_last[32] == 0);
+        uint8_t expected[7];
+        CHECK(!aston_x70_request(i, l.control.transaction, expected) && !memcmp(expected, peer_last + 32, 7));
+        CHECK(l.scan.active && l.scan.next == i && l.scan.transaction == l.control.transaction);
+        n = response(data, i, l.control.transaction);
+        CHECK(!qcom_glink_send(&peer, pc, p, frame(p, 1, 90 + i, AstonX70ClientPort, data, n)));
+        cycle(&l, &peer, 3032 + i * 2);
+    }
+    CHECK(!l.scan.active && l.scan.result == AstonX70Ok && l.control.status.valid == 7);
+    CHECK(l.control.status.registration == 1 && l.control.status.packet_attach == 1);
+    CHECK(aston_x70_sample(&l, 3100) == AstonX70Waiting && !l.control.status.valid);
+    cycle(&l, &peer, 3101);
+    response(data, 0, l.control.transaction);
+    data[25] = 0; data[15] = 9; data[5] = 19;
+    CHECK(!qcom_glink_send(&peer, pc, p, frame(p, 1, 90, AstonX70ClientPort, data, 26)));
+    cycle(&l, &peer, 3102);
+    CHECK(!l.scan.active && l.scan.result == AstonX70Ok && l.control.status.valid == 1 && !l.control.status.card_count);
+    CHECK(peer_received == 9 && !l.control.pending);
+    CHECK(aston_x70_sample(&l, 3200) == AstonX70Waiting);
+    cycle(&l, &peer, 3201);
+    n = response(data, 0, l.control.transaction);
+    CHECK(!qcom_glink_send(&peer, pc, p, frame(p, 1, 90, AstonX70ClientPort, data, n)));
+    cycle(&l, &peer, 3202);
+    CHECK(l.control.pending && l.scan.next == 1);
+    CHECK(!qcom_glink_send(&peer, pc, p, ctrl(p, 5, 11, 1, 90)));
+    cycle(&l, &peer, 3203);
+    CHECK(!l.scan.active && l.scan.result == AstonX70Changed && !l.control.pending && !l.control.status.valid);
+    CHECK(aston_x70_sample(&l, 3210) == AstonX70Waiting && !l.control.pending);
+    cycle(&l, &peer, 15209);
+    CHECK(l.scan.active);
+    cycle(&l, &peer, 15210);
+    CHECK(!l.scan.active && l.scan.result == AstonX70Timeout);
+    CHECK(aston_x70_sample(&l, 16000) == AstonX70Waiting);
+    cycle(&l, &peer, 15999);
+    CHECK(!l.scan.active && l.scan.result == AstonX70Timeout);
+    CHECK(aston_x70_sample(&l, 16010) == AstonX70Waiting);
     CHECK(!qcom_glink_send(&peer, pc, p, ctrl(p, 3, 0, 0, 0)));
-    cycle(&l, &peer, 3025);
+    cycle(&l, &peer, 16011);
     CHECK(!l.control.status.valid && !l.control.router.remote_count && l.resets == 1);
+    CHECK(!l.scan.active && l.scan.result == AstonX70Changed && aston_x70_sample(&l, 16011) == AstonX70NoEndpoint);
     aston_x70_detach(&l);
     CHECK(!l.up && !l.glink && !l.channel);
 }
@@ -300,7 +487,7 @@ static void replay(void)
 
 int main(int argc, char **argv)
 {
-    test_parser(); test_router(); test_firmware(); test_survey(); test_link();
+    test_parser(); test_router(); test_firmware(); test_survey(); test_link(); test_credit(0); test_credit(1);
     if (argc == 2 && !strcmp(argv[1], "--replay")) replay();
     printf("PASS Aston X70 control, GLINK, SMEM and firmware: %u checks\n", checks);
     return 0;

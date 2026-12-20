@@ -39,6 +39,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, help="Local *.b00 and *.sizes from this phone")
     parser.add_argument("--replay", type=Path, help="Local numeric qrtr-lookup snapshot")
+    parser.add_argument("--firmware-stream", action="store_true",
+                        help="Verify a local stdin stream of nonempty bNN pieces and the MDT for each region")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as name:
         td = Path(name)
@@ -57,6 +59,9 @@ def main():
         headers = build("aston_x70_headers", FW)
         if args.headers:
             subprocess.run([headers, args.headers], check=True)
+        stream = build("aston_x70_stream", FW)
+        if args.firmware_stream:
+            subprocess.run([stream], check=True)
         freestanding = os.environ.copy()
         freestanding.pop("SDKROOT", None)
         for source in FW + CONTROL:

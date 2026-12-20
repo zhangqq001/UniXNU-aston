@@ -33,6 +33,7 @@ typedef void (*QcomQrtrReceive)(void *context, QcomQrtr *q, uint32_t port, uint3
 struct QcomQrtr {
     uint32_t local_node, remote_node;  /* remote_node: QCOM_QRTR_NODE_BROADCAST until the remote's hello */
     uint8_t hello_sent, hello_received;
+    uint8_t addressed_resumes; /* IPCRTR sends RESUME_TX to the originating data endpoint. */
     QcomQrtrSend send;
     void *send_context;
     struct {uint32_t service, instance, port; uint8_t client; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];

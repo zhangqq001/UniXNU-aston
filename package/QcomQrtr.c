@@ -132,7 +132,16 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
+        if (confirm && q->addressed_resumes) {
+            /* Match OnePlus SM8550 qrtr_send_resume_tx(): reverse the DATA
+             * addresses and identify the *receiving* client in the body. */
+            uint8_t reply[CTRL_BYTES] = {0};
+            put32(reply, QCOM_QRTR_RESUME_TX);
+            put32(reply + 4, q->local_node);
+            put32(reply + 8, dst_port);
+            if (!emit(q, QCOM_QRTR_RESUME_TX, dst_port, src_node, src_port, reply, sizeof reply))
+                q->resumes_sent++;
+        } else if (confirm) {  /* preserve the ADSP control-port dialect */
             const uint32_t words[4] = {src_node, src_port, 0, 0};
             if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
         }

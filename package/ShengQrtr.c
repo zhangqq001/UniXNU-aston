@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "QcomQrtr.h"
+#include "ShengQrtrDomains.h"
 #include "ShengAdsp.h"
 
 /* [0] stage (1 channel registered, 2 link up, 3 the DSP's hello, negative: registration failed), [1] packets in, [2] data packets in,
@@ -17,13 +18,6 @@ volatile int32_t native_qrtr_stats[16];
 char native_qrtr_text[96];
 
 enum {kLocalNode = 1, kLocatorPort = 1};
-
-static const char *const kAudio[] = {"avs/audio", NULL};
-static const char *const kGps[] = {"gps/gps_service", NULL};
-static const QcomPdDomain kDomains[] = {
-    {"msm/adsp/audio_pd", 74, kAudio},   {"msm/adsp/root_pd", 74, NULL}, {"msm/adsp/charger_pd", 74, NULL},
-    {"msm/adsp/sensor_pd", 74, NULL},    {"msm/cdsp/root_pd", 76, NULL}, {"msm/modem/root_pd", 180, kGps},
-};
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
@@ -75,7 +69,7 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
         const uint8_t *name = qcom_qmi_tlv(&m, 0x01, &size);
         if (name) native_qrtr_stats[13] = (int32_t)(size | (size ? (uint32_t)name[0] << 8 : 0));
     }
-    const uint32_t n = qcom_servloc_answer(kDomains, sizeof kDomains / sizeof kDomains[0], data, length, answer, sizeof answer);
+    const uint32_t n = sheng_domain_list(data, length, answer, sizeof answer);
     if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) native_qrtr_stats[7]++;
 }
 

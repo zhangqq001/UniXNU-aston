@@ -36,6 +36,17 @@ typedef struct {
  * the firmware here. Keep scratch off the kernel stack. */
 int aston_x70_layout(unsigned which, QcomMdtImage *scratch, uint64_t bytes, QcomMdtRead read, void *ctx,
                      AstonX70Layout *layout);
+/* Stage an immutable source into two disjoint caller-owned RAM buffers.
+ * Offsets are relative to the board region. Only the exact 4 KiB-aligned
+ * image span and the original metadata bytes are used. No MMIO or PAS calls.
+ * Supply private storage for the parser and result, separate from the buffers.
+ * The result is valid only on success. A failed transfer clears both ranges. */
+typedef struct {
+    uint8_t *image, *metadata;
+    size_t capacity, metadata_capacity;
+} AstonX70Ram;
+int aston_x70_prepare(unsigned which, QcomMdtImage *scratch, uint64_t bytes, QcomMdtRead read, void *ctx,
+                      const AstonX70Ram *ram, AstonX70Layout *layout);
 int aston_x70_survey(const QcomSmem *smem, AstonX70Survey *survey);
 
 #ifdef __cplusplus

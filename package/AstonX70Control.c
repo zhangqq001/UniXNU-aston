@@ -140,6 +140,7 @@ int aston_x70_open(AstonX70Control *l, QcomQrtrSend send, void *context, uint32_
     *l = (AstonX70Control){0};
     l->client_port = port;
     qcom_qrtr_init(&l->router, AstonX70AppsNode, send, context);
+    l->router.addressed_resumes = 1;
     if (qcom_qrtr_directory(&l->router, l->servers, AstonX70Servers) ||
         qcom_qrtr_add_client(&l->router, port, receive, l)) return AstonX70Invalid;
     qcom_qrtr_start(&l->router);
@@ -160,26 +161,39 @@ int aston_x70_feed(AstonX70Control *l, const uint8_t *p, uint32_t n)
     if (!l || !p || n < QCOM_QRTR_HEADER || u32(p) != 1 || u32(p + 8) != AstonX70ModemNode)
         return AstonX70Invalid;
     uint32_t type = u32(p + 4), dest = u32(p + 24);
-    if (dest != AstonX70AppsNode && (dest != QCOM_QRTR_NODE_BROADCAST || type == QCOM_QRTR_DATA))
+    uint32_t size = u32(p + 20), body = n - QCOM_QRTR_HEADER;
+    if (size > body || (size != body && body - size != ((0u - size) & 3u))) return AstonX70Invalid;
+    int addressed = type == QCOM_QRTR_DATA || type == QCOM_QRTR_RESUME_TX;
+    if (dest != AstonX70AppsNode && (dest != QCOM_QRTR_NODE_BROADCAST || addressed))
         return AstonX70Invalid;
-    if (type != QCOM_QRTR_DATA && (u32(p + 12) != QCOM_QRTR_PORT_CTRL || u32(p + 28) != QCOM_QRTR_PORT_CTRL))
+    if (!addressed && (u32(p + 12) != QCOM_QRTR_PORT_CTRL || u32(p + 28) != QCOM_QRTR_PORT_CTRL))
+        return AstonX70Invalid;
+    if (addressed && (!u32(p + 12) || u32(p + 12) >= QCOM_QRTR_PORT_CTRL ||
+                      !u32(p + 28) || u32(p + 28) >= QCOM_QRTR_PORT_CTRL)) return AstonX70Invalid;
+    if (type == QCOM_QRTR_RESUME_TX && (size < 12 || u32(p + 36) != AstonX70ModemNode || u32(p + 40) != u32(p + 12)))
         return AstonX70Invalid;
     if (type != QCOM_QRTR_HELLO && !l->router.hello_received) return AstonX70Changed;
     if ((type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER) &&
         (n < QCOM_QRTR_HEADER + 20 || u32(p + QCOM_QRTR_HEADER + 12) != AstonX70ModemNode))
         return AstonX70Invalid;
+    int update = type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER;
+    const QcomQrtrServer *old = update ? aston_x70_endpoint(l, AstonX70Uim) : 0;
+    uint32_t uim_port = old ? old->port : 0;
     if (qcom_qrtr_receive(&l->router, p, n)) return AstonX70Invalid;
     if (type == QCOM_QRTR_BYE) aston_x70_close(l);
-    if (type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER) {
+    if (update) {
+        /* The UIM service may disappear while a refresh is outstanding or
+         * after it timed out. Its old card sample need not still be valid. */
+        const QcomQrtrServer *uim = aston_x70_endpoint(l, AstonX70Uim);
+        if (uim_port && (!uim || uim->port != uim_port)) {
+            invalidate(l, AstonX70Registration);
+            invalidate(l, AstonX70PacketStatus);
+        }
         for (unsigned i = 0; i < AstonX70QueryCount; ++i) {
             if (!(l->status.valid & (1u << i)) && !(l->pending && l->query == i)) continue;
             const QcomQrtrServer *s = aston_x70_endpoint(l, aston_x70_service(i));
             if (s && s->port == l->source[i].port) continue;
             invalidate(l, i);
-            if (i == AstonX70CardStatus) {
-                invalidate(l, AstonX70Registration);
-                invalidate(l, AstonX70PacketStatus);
-            }
         }
     }
     return AstonX70Ok;
