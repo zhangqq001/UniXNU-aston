@@ -101,8 +101,8 @@ static int read_status(int fd, unsigned query, AstonX70Status *status)
 int main(void)
 {
     AstonX70Status status = {0};
-    int result[AstonX70QueryCount];
-    for (unsigned i = 0; i < AstonX70QueryCount; ++i) {
+    int result[AstonX70BasicCount];
+    for (unsigned i = 0; i < AstonX70BasicCount; ++i) {
         int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         if (fd < 0) {printf("socket errno=%d\n", errno); return 2;}
         result[i] = read_status(fd, i, &status);

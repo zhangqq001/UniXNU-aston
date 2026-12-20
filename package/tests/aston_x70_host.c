@@ -6,6 +6,7 @@
 #include "../AstonX70Edge.h"
 #include "../AstonX70Memory.h"
 #include "../AstonX70Power.h"
+#include "../AstonX70Data.h"
 #include "../QcomQmp.h"
 #include "../AstonX70Firmware.h"
 #include "../QcomSmp2p.h"
@@ -117,7 +118,7 @@ static void test_parser(void)
 {
     uint8_t b[160], req[7];
     AstonX70Status status = {0};
-    CHECK(aston_x70_request(3, 1, req) == AstonX70Invalid);
+    CHECK(aston_x70_request(AstonX70QueryCount, 1, req) == AstonX70Invalid);
     CHECK(aston_x70_request(1, 0, req) == AstonX70Invalid);
     for (unsigned i = 0; i < 3; ++i) {
         unsigned n = response(b, i, 0x1234);
@@ -148,6 +149,63 @@ static void test_parser(void)
     }
     CHECK(status.valid == 7 && status.card_count == 2 && status.card_state[0] == 1 && status.card_state[1] == 1);
     CHECK(status.registration == 1 && status.packet_attach == 1 && status.packet_status == 2);
+}
+
+static void test_radio_gets(void)
+{
+    AstonX70Control c;
+    uint8_t b[256], req[7], compacted[256];
+    const unsigned mode = AstonX70OperatingMode, sig = AstonX70SignalInfo;
+    CHECK(aston_x70_service(mode) == 2 && aston_x70_service(sig) == 3 && AstonX70BasicCount == 3);
+    CHECK(!aston_x70_request(mode, 0x3456, req) && !memcmp(req, (uint8_t[]){0,0x56,0x34,0x2d,0,0,0}, 7));
+    CHECK(!aston_x70_request(sig, 0x3456, req) && !memcmp(req, (uint8_t[]){0,0x56,0x34,0x4f,0,0,0}, 7));
+    CHECK(!aston_x70_open(&c, sink, NULL, 0x4000));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 2, 0, 0, 0)));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 4, 2, 1, 51)));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 4, 3, 1, 52)));
+    CHECK(aston_x70_query(&c, mode, 1) == AstonX70Waiting);
+    /* Error 74 with a spurious zero mode must never report online. */
+    uint8_t m[] = {2,1,0,0x2d,0,11,0,2,4,0,1,0,74,0,1,1,0,0};
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 52, 0x4000, m, sizeof m)) && c.pending);
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 51, 0x4000, m, sizeof m)) && !c.pending);
+    CHECK(c.result == AstonX70Rejected && c.protocol_error == AstonX70InfoUnavailable &&
+          !c.status.valid && c.status.mode == AstonX70ModeUnknown);
+    m[10] = m[12] = 0;
+    for (unsigned v = 0; v <= 255; ++v) {
+        m[17] = v;
+        AstonX70Status s = {.mode = AstonX70ModeUnknown};
+        int rc = aston_x70_reply(mode, 1, m, sizeof m, &s);
+        if (v <= 7 || v == 255) CHECK(!rc && s.valid == (1u << mode) && s.mode == v);
+        else CHECK(rc == AstonX70Invalid && !s.valid && s.mode == AstonX70ModeUnknown);
+    }
+    CHECK(aston_x70_query(&c, mode, 2) == AstonX70Waiting && !c.protocol_error);
+    m[17] = 6; m[1] = 2;
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 51, 0x4000, m, sizeof m)));
+    CHECK(!c.result && c.status.mode == AstonX70PersistentLowPower);
+    CHECK(aston_x70_query(&c, sig, 3) == AstonX70Waiting);
+    /* LTE RSRP -105, NR RSRP -82. Include an unrelated optional field. */
+    uint8_t n[64] = {2,3,0,0x4f,0,27,0, 2,4,0,0,0,0,0,
+                     0x17,4,0,0xae,0xff,9,0, 0x14,6,0,0xb0,0xf2,0x97,0xff,0x1e,0, 0x12,1,0,0x91};
+    unsigned len = frame(b, 1, 52, 0x4000, n, 34);
+    CHECK(!aston_x70_feed(&c, compacted, compact(compacted, b, len, 3)));
+    CHECK(!c.result && c.status.signal_valid == 3 && c.status.lte_rsrp == -105 && c.status.nr_rsrp == -82);
+    CHECK(c.status.valid == ((1u << mode) | (1u << sig)));
+    AstonX70Status old = c.status;
+    for (unsigned i = 0; i < 34; ++i)
+        CHECK(aston_x70_reply(sig, 3, n, i, &c.status) == AstonX70Invalid);
+    memcpy(n + 34, n + 14, 7); n[5] = 34;
+    CHECK(aston_x70_reply(sig, 3, n, 41, &c.status) == AstonX70Invalid);
+    CHECK(!memcmp(&old, &c.status, sizeof old));
+    n[17] = 0; n[18] = 0x80; n[5] = 14;
+    CHECK(!aston_x70_reply(sig, 3, n, 21, &c.status) && !c.status.signal_valid && !c.status.nr_rsrp);
+    n[5] = 7;
+    CHECK(!aston_x70_reply(sig, 3, n, 14, &c.status) && !c.status.signal_valid);
+    n[5] = 27; n[17] = 0xae; n[18] = 0xff;
+    CHECK(!aston_x70_reply(sig, 3, n, 34, &c.status) && c.status.signal_valid == 3);
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 5, 3, 1, 52)));
+    CHECK(!c.status.signal_valid && !c.status.nr_rsrp && !c.status.lte_rsrp && c.status.valid == (1u << mode));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 5, 2, 1, 51)));
+    CHECK(c.status.mode == AstonX70ModeUnknown && !c.status.valid);
 }
 
 static void test_router(void)
@@ -566,7 +624,84 @@ static void edge_ring(void *ctx, uint32_t client, uint32_t signal)
     CHECK(client == 2 && (signal == 0 || signal == 2));
     ++counts[signal];
 }
-static void test_edge(unsigned scenario)
+/* One owner and one simulated peer. The local numeric replay supplies only
+ * service advertisements. File contents, QMI replies and IP are generated. */
+static void exchange(AstonX70Edge *e, QcomGlink *peer, QcomGlinkChannel *pc, const uint8_t *p, unsigned n)
+{
+    if (n) CHECK(!qcom_glink_send(peer, pc, p, n));
+    CHECK(!aston_x70_edge_pump(e, 314));
+    CHECK(qcom_glink_poll(peer) >= 0);
+}
+
+static void session(AstonX70Edge *e, QcomGlink *peer, QcomGlinkChannel *pc, const QcomQrtrServer *map, unsigned count)
+{
+    uint8_t p[256], data[128];
+    AstonX70Control *c = &e->link.control;
+    CHECK(!aston_x70_edge_pump(e, 313) && e->phase == AstonX70EdgeLive);
+    CHECK(qcom_glink_poll(peer) >= 0);
+    CHECK(read32(peer_last+36) == 14 && read32(peer_last+48) == AstonX70RmtfsPort);
+    CHECK(!c->router.remote_count && !c->pending);
+    /* Wait for UIM while the peer opens its first file and reads one sector. */
+    CHECK(aston_x70_sample(&e->link,314) == AstonX70Waiting && !c->pending);
+    uint8_t open[] = {0,1,0,1,0,18,0,1,15,0,'/','b','o','o','t','/','m','o','d','e','m','_','f','s','1'};
+    uint8_t alloc[] = {0,2,0,4,0,14,0,1,4,0,1,0,0,0,2,4,0,0,0,0x28,0};
+    uint8_t get[] = {0,3,0,3,0,31,0,1,4,0,1,0,0,0,2,1,0,0,3,13,0,1,0,0,0,0,0,0,0,0,1,0,0,0,4,1,0,0};
+    uint8_t *requests[] = {open,alloc,get};
+    unsigned lengths[] = {sizeof open,sizeof alloc,sizeof get};
+    for (unsigned i=0;i<3;++i) {
+        if (i == 2) put32(get+26,read32(peer_last+49));
+        unsigned n = frame(p,1,7,AstonX70RmtfsPort,requests[i],lengths[i]);
+        exchange(e,peer,pc,p,n);
+        CHECK(read32(peer_last+12) == AstonX70RmtfsPort && read32(peer_last+28) == 7);
+        CHECK(peer_last[32] == 2 && peer_last[33] == i+1 && !read32(peer_last+42));
+    }
+    CHECK(e->link.rmtfs->read_sectors == 1 && e->link.rmtfs->ram.window.bytes[511] == 0x7b);
+    for (unsigned i=0;i<count;++i) {
+        unsigned n = ctrl(p,4,map[i].service,map[i].instance,map[i].port);
+        exchange(e,peer,pc,p,n);
+    }
+    CHECK(c->router.remote_count == count && !c->router.remote_dropped);
+    for (unsigned i=0;i<AstonX70QueryCount;++i) {
+        if (i >= AstonX70BasicCount) {
+            CHECK(!e->link.scan.active);
+            CHECK(aston_x70_query(c,i,314) == AstonX70Waiting);
+            exchange(e,peer,pc,NULL,0);
+        }
+        const QcomQrtrServer *s = aston_x70_endpoint(c,aston_x70_service(i));
+        CHECK(s && c->pending && c->query == i && read32(peer_last+28) == s->port);
+        CHECK(!aston_x70_request(i,c->transaction,data) && !memcmp(data,peer_last+32,7));
+        unsigned bytes;
+        if (i < AstonX70BasicCount) bytes = response(data,i,c->transaction);
+        else {
+            static const uint8_t mode[] = {1,1,0,0};
+            static const uint8_t signal[] = {0x17,4,0,0xaa,0xff,0,0};
+            static const uint8_t format[] = {16,1,0,0,17,4,0,2,0,0,0,18,4,0,9,0,0,0,19,4,0,9,0,0,0,
+                21,4,0,63,0,0,0,22,4,0,0x4c,0xfd,0,0,23,4,0,32,0,0,0,24,4,0,0,0x40,0,0};
+            const uint8_t *items[] = {mode,signal,format};
+            unsigned sizes[] = {sizeof mode,sizeof signal,sizeof format}, j = i - AstonX70BasicCount;
+            bytes = 14 + sizes[j];
+            data[0] = 2; data[5] = bytes-7;
+            memcpy(data+7,(uint8_t[]){2,4,0,0,0,0,0},7);
+            memcpy(data+14,items[j],sizes[j]);
+        }
+        exchange(e,peer,pc,p,frame(p,1,s->port,AstonX70ClientPort,data,bytes));
+        CHECK(c->status.valid & (1u<<i));
+    }
+    CHECK(c->status.valid == 63 && c->status.mode == 0 && c->status.nr_rsrp == -86 &&
+          c->status.registration == 1 && c->status.packet_attach == 1 && c->status.packet_status == 2);
+    const AstonX70Route routes[4] = {{1500,7,1}};
+    uint8_t ip[40] = {0x60};
+    CHECK(aston_x70_encode(c,routes,0,ip,sizeof ip,p,sizeof p) == 48);
+    /* Re-sampling SIM status must not silently discard the live WDA format. */
+    CHECK(aston_x70_sample(&e->link,314) == AstonX70Waiting);
+    CHECK(c->status.valid == 56 && !c->status.card_count && !c->status.registration &&
+          !c->status.packet_status && c->status.mode == AstonX70Online && c->status.nr_rsrp == -86);
+    AstonX70Batch batch;
+    CHECK(!aston_x70_split(c,routes,p,48,&batch) && batch.count == 1 && batch.packets[0].version == 6);
+    CHECK(!e->link.bad && !e->link.refused && !e->link.rmtfs->lost);
+}
+
+static void test_edge(unsigned scenario, const QcomQrtrServer *map, unsigned count)
 {
     static uint32_t words[0x40000 / 4], before[0x40000 / 4];
     static uint8_t buffers[AstonX70IntentBytes * AstonX70Intents], remote[512 * 10];
@@ -593,6 +728,14 @@ static void test_edge(unsigned scenario)
     CHECK(!memcmp(before, words, sizeof words));
     p[4] = p[2];
     CHECK(!aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells));
+    static uint8_t shared[AstonX70RmtfsWindow], copies[4][512];
+    static AstonX70Rmtfs files;
+    if (map) {
+        AstonX70RmtfsRam ram = {.window={shared,sizeof shared},.bus_address=0x10000000};
+        for (unsigned i=0;i<4;++i) ram.files[i] = (AstonX70RmtfsSpan){copies[i],512};
+        copies[0][511] = 0x7b;
+        CHECK(!aston_x70_serve_ram(&e.link,&files,&ram));
+    }
     CHECK(!bells[0] && !bells[2] && e.phase == AstonX70EdgePrepared && !e.glink.rx.data);
     CHECK(!qcom_smp2p_check_in(e.smp.out, 1, 0));
     QcomSmp2p view = {.in = e.smp.out};
@@ -635,9 +778,12 @@ static void test_edge(unsigned scenario)
     CHECK(pc->up && e.link.up && bells[0] && e.rx_offset == at && e.rx_bytes == n);
     uint8_t pdu[256];
     CHECK(!qcom_glink_send(&peer, pc, pdu, ctrl(pdu, 2, 0, 0, 0)));
-    CHECK(!qcom_glink_send(&peer, pc, pdu, ctrl(pdu, 4, 11, 1, 90)));
-    CHECK(!aston_x70_edge_pump(&e, 313) && e.phase == AstonX70EdgeLive);
-    CHECK(aston_x70_sample(&e.link, 314) == AstonX70Waiting);
+    if (map) session(&e,&peer,pc,map,count);
+    else {
+        CHECK(!qcom_glink_send(&peer, pc, pdu, ctrl(pdu, 4, 11, 1, 90)));
+        CHECK(!aston_x70_edge_pump(&e, 313) && e.phase == AstonX70EdgeLive);
+        CHECK(aston_x70_sample(&e.link, 314) == AstonX70Waiting);
+    }
     CHECK(!aston_x70_edge_pump(&e, 314) && e.link.control.pending);
     if (scenario == 2) mss.out[4] |= QCOM_SMP2P_FLAG_RESTART_DONE;
     else if (scenario == 3) d[3] = n;
@@ -646,6 +792,7 @@ static void test_edge(unsigned scenario)
     int expected = scenario == 2 ? AstonX70Changed : scenario == 3 ? AstonX70Invalid : AstonX70Transport;
     CHECK(aston_x70_edge_pump(&e, 315) == expected && e.phase == AstonX70EdgeStopped);
     CHECK(!e.link.control.pending && !e.link.scan.active && !e.link.up && !e.ring);
+    if (map) CHECK(!files.router && !files.opened && !files.client && !e.link.control.status.valid);
     CHECK(aston_x70_edge_pump(&e, 316) == AstonX70Invalid);
     aston_x70_edge_stop(&e);
     CHECK(!memcmp(before, words, sizeof words) && !memcmp(sentinel, audio, sizeof sentinel));
@@ -790,6 +937,8 @@ static void replay(void)
         CHECK(aston_x70_endpoint(&l, required[i]));
         if (qcom_qrtr_find_remote(&old, required[i]) < 0) lost++;
     }
+    CHECK(aston_x70_endpoint(&l, AstonX70Wda) && aston_x70_endpoint(&small, AstonX70Wda));
+    test_edge(4,l.servers,count);
     printf("PASS PJE110 replay: %u/%u services on both header formats, all six endpoints, default table lost %u endpoints\n",
            l.router.remote_count, count, lost);
 }
@@ -797,9 +946,12 @@ static void replay(void)
 int main(int argc, char **argv)
 {
     test_parser(); test_router(); test_firmware(); test_survey(); test_link(); test_credit(0); test_credit(1);
-    for (unsigned i = 0; i < 4; ++i) test_edge(i);
+    for (unsigned i = 0; i < 4; ++i) test_edge(i,NULL,0);
+    const QcomQrtrServer demo[] = {{1,1,0,40},{2,1,0,41},{3,1,0,42},{11,1,0,43},{26,1,0,44}};
+    test_edge(4,demo,sizeof demo/sizeof demo[0]);
     test_memory();
     test_power();
+    test_radio_gets();
     test_compact();
     test_smem_bounds();
     if (argc == 2 && !strcmp(argv[1], "--replay")) replay();

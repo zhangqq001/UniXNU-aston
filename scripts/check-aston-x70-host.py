@@ -13,7 +13,7 @@ if not PKG.is_dir():
     PKG = ROOT / "kits/sheng"
 FW = ["QcomMdt.c", "QcomSmem.c", "QcomSmp2p.c", "AstonX70Firmware.c", "AstonX70Memory.c"]
 CONTROL = ["QcomGlink.c", "QcomQrtr.c", "AstonX70Control.c", "AstonX70Link.c", "AstonX70Edge.c",
-           "QcomRpmh.c", "AstonX70Power.c"]
+           "QcomRpmh.c", "AstonX70Power.c", "AstonX70Rmtfs.c", "AstonX70Data.c"]
 FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-fno-omit-frame-pointer",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
 
@@ -60,6 +60,11 @@ def main():
             subprocess.run([test, "--replay"], input=replay(args.replay), text=True, check=True)
         else:
             subprocess.run([test], check=True)
+        ram = build("aston_x70_rmtfs", ["QcomGlink.c", "QcomQrtr.c", "AstonX70Control.c",
+                                       "AstonX70Link.c", "AstonX70Rmtfs.c"])
+        subprocess.run([ram], check=True)
+        packets = build("aston_x70_data", ["QcomQrtr.c", "AstonX70Control.c", "AstonX70Data.c"])
+        subprocess.run([packets], check=True)
         headers = build("aston_x70_headers", FW)
         if args.headers:
             subprocess.run([headers, args.headers], check=True)
