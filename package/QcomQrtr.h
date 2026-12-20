@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The IPC router (QRTR, version 1 headers) on one link to one remote node, with the name service duties of this side: say hello, announce
+/* The IPC router (QRTR, v1 transmit and optional compact receive) on one link to one remote node. Say hello, announce
  * our services to the remote once it has said hello, answer flow control, and keep the list of the services the remote announces. Our
  * services are ports with a receive callback. No allocation and no waiting: the owner feeds every received packet in and gives a send
  * callback that queues one packet (it may refuse; the counters show it). */
@@ -56,6 +56,14 @@ int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, vo
 int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
 /* The link is up: says hello. */
 void qcom_qrtr_start(QcomQrtr *q);
+/* A view into one complete packet. Decode once before any board-specific
+ * source, destination and service checks. Keep the packet until dispatch returns. */
+typedef struct {
+    uint32_t type, src_node, src_port, dst_node, dst_port, confirm, size, body;
+    const uint8_t *data;
+} QcomQrtrFrame;
+int qcom_qrtr_decode(const uint8_t *packet, uint32_t length, int compact, QcomQrtrFrame *frame);
+int qcom_qrtr_dispatch(QcomQrtr *q, const QcomQrtrFrame *frame);
 /* One received packet. Returns 0, or -1 when it was not a valid packet. */
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */

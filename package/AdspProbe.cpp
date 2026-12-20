@@ -26,6 +26,7 @@ extern "C" {
 #include "QcomMdt.h"
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
+#include "AstonX70Power.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -35,6 +36,7 @@ void sheng_qrtr_start(void);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 void aston_x70_probe(const QcomSmem *smem, unsigned mode);
+void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver);
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -231,6 +233,11 @@ bool readCmdDb(uint8_t *copy) {
     return true;
 }
 QcomRpmhResource gLcx, gLmx;
+// Only the ADSP worker uses these. Inspect its existing command DB copy,
+// without opening another mailbox, claiming a TCS or applying a modem vote.
+AstonX70Power gModemPlan;
+int gModemLookup;
+bool gModemSurvey, gReleaseAck;
 int gTcs = -1;
 
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are 0
@@ -256,6 +263,7 @@ int vote(uint32_t lcx, uint32_t lmx) {
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
     native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
+    gReleaseAck = !lcx && !lmx && done;
     return 0;
 }
 
@@ -570,6 +578,10 @@ bool start() {
         qcom_rpmh_level_index(&gLcx, 0xffffffffu, &lcx) || qcom_rpmh_level_index(&gLmx, 0xffffffffu, &lmx)) {
         fail(StRails, -2); release(dtb); release(adsp); return false;
     }
+    if (x70 == 2) {
+        gModemLookup = aston_x70_power_lookup(db, kCmdDbSize, &gModemPlan);
+        gModemSurvey = true;
+    }
     if ((rc = vote(lcx, lmx))) {fail(StRails, rc); release(dtb); release(adsp); return false;}
     stage(StRails);
 
@@ -635,10 +647,21 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
+    if (mode < 2) return;
+    const bool started = start() && startGlink();
+    unsigned previous = ~0u;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
+        if (gModemSurvey) {
+            const unsigned flags = aston_x70_owner_flags(started ? gSlave : UINT32_MAX,
+                                                          gHandedOver, gQmp.state, gReleaseAck);
+            if (previous != flags) {
+                aston_x70_report_power(&gModemPlan, gModemLookup, flags, (uint32_t)native_adsp_stats[6]);
+                previous = flags;
+            }
+        }
+        if (!started) return;
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));

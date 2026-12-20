@@ -378,7 +378,8 @@ jobs:
           import json, os, pathlib, subprocess, tomllib
           root = pathlib.Path(os.environ["WORK"])
           kernel = (root / "kernel/kernel.macho").read_bytes()
-          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats", b"AstonX70Stats", b"AstonX70Memory", b"modem_a:modem_dtb", b"modem_a:ipa_fws"):
+          for tag in (b"AstonWifiStats", b"aston-ids", b"AstonFrameStats", b"AstonX70Stats", b"AstonX70Memory",
+                      b"AstonX70Power", b"[x70pwr]", b"modem_a:modem_dtb", b"modem_a:ipa_fws"):
               if tag not in kernel:
                   raise SystemExit(f"Missing feature marker {tag.decode()}")
           img = root / "payload/payload.img"

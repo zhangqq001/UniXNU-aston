@@ -42,10 +42,19 @@ typedef struct {
     uint8_t directory;
 } FatFile;
 
+/* Optional continuation for one immutable file on one mounted volume.
+ * Zero before first use and on remount. A seek always starts a fresh walk. */
+typedef struct {
+    const FatVolume *volume;
+    const FatFile *file;
+    uint32_t first, size, next_offset, cluster;
+} FatCursor;
+
 int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context);
 /* path: names separated by '/', each matched in any case against the long name, else the 8.3 name ("image/adsp.b00"). */
 int fat_open(FatVolume *v, const char *path, FatFile *file);
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length);
+int fat_read_next(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length, FatCursor *cursor);
 
 #ifdef __cplusplus
 }

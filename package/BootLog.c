@@ -192,6 +192,7 @@ extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t native_aston_x70_stats[16] __attribute__((weak_import));
 extern int32_t native_aston_x70_memory[8] __attribute__((weak_import));
+extern int32_t native_aston_x70_power[7] __attribute__((weak_import));
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_audio_amps[6][4] __attribute__((weak_import));
 extern volatile int32_t native_adsp_audio[8] __attribute__((weak_import));
@@ -472,6 +473,28 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   char head[96];
   snprintf(head, sizeof head, "#slot %u t=%us tag=%s", slot, now, &boot_progress_tag ? boot_progress_tag() : "");
   at = put(out, at, cap, head, sizeof head);
+  // Keep the numeric survey directly after the slot header. The Android
+  // reader needs only the first block, even when the rest of the slot fills.
+  if (&native_aston_x70_stats && __atomic_load_n(&native_aston_x70_stats[0], __ATOMIC_ACQUIRE) == 1) {
+    char row[224];
+    const int32_t *s = native_aston_x70_stats;
+    snprintf(row, sizeof row, "[x70] smem=%d items=%x slave=%x ipa=%x dtb=%d/%d/%x mpss=%d/%d/%x gsi=%d/%d/%x ms=%d reg=%d",
+             s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
+    at = put(out, at, cap, row, sizeof row);
+    if (&native_aston_x70_memory && native_aston_x70_memory[0]) {
+      const int32_t *m = native_aston_x70_memory;
+      snprintf(row, sizeof row, "[x70mem] rc=%d runs=%d low=%d units64k=%d matched=%d kept=%d policy=%d",
+               m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&native_aston_x70_power && __atomic_load_n(&native_aston_x70_power[0], __ATOMIC_ACQUIRE) == 1) {
+      const int32_t *p = native_aston_x70_power;
+      const uint32_t last = (uint32_t)__atomic_load_n(&p[6], __ATOMIC_ACQUIRE);
+      snprintf(row, sizeof row, "[x70pwr] rc=%d cx=%d mss=%d cxlevel=%d msslevel=%d dsp=%u preview=%d",
+               p[1], p[2], p[3], p[4], p[5], last & 0xffffu, (int)(int16_t)(last >> 16));
+      at = put(out, at, cap, row, sizeof row);
+    }
+  }
   if (&boot_progress_page_text) {
     at = put(out, at, cap, "[page]", 8);
     for (unsigned i = 0; i < 48; ++i) if (boot_progress_page_text[i][0]) at = put(out, at, cap, boot_progress_page_text[i], 120);
@@ -1463,19 +1486,6 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
-  if (&native_aston_x70_stats && __atomic_load_n(&native_aston_x70_stats[0], __ATOMIC_ACQUIRE) == 1) {
-    char row[192];
-    const int32_t *s = native_aston_x70_stats;
-    snprintf(row, sizeof row, "[x70] smem=%d items=%x slave=%x ipa=%x dtb=%d/%d/%x mpss=%d/%d/%x gsi=%d/%d/%x ms=%d reg=%d",
-             s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]);
-    at = put(out, at, cap, row, sizeof row);
-    if (&native_aston_x70_memory && native_aston_x70_memory[0]) {
-      const int32_t *m = native_aston_x70_memory;
-      snprintf(row, sizeof row, "[x70mem] rc=%d runs=%d low=%d units64k=%d matched=%d kept=%d policy=%d",
-               m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
-      at = put(out, at, cap, row, sizeof row);
-    }
-  }
   // Audio DSP bring-up (AdspProbe.cpp): stage and error, IPCC interrupts, the DSP's slave-kernel bits, SMEM items, AOSS mailbox, RSC id,
   // adsp.mbn KiB, ms to ready, GLINK messages in/out, channels up, opens nobody serves, last SCM result, rail votes; then its note.
   if (&native_adsp_stats && native_adsp_stats[0]) {
@@ -1976,6 +1986,9 @@ static size_t log_groups_filter(char *text, size_t length) {
           || !strncmp(text + in, "[aston-bl]", 10)
           || !strncmp(text + in, "[aston-camera]", 14)
           || !strncmp(text + in, "[aston-appleid]", 15)
+          || !strncmp(text + in, "[x70] ", 6)
+          || !strncmp(text + in, "[x70mem] ", 9)
+          || !strncmp(text + in, "[x70pwr] ", 9)
           || ((log_group_on >> log_tag_group(text + in + 1)) & 1);
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}

@@ -158,28 +158,29 @@ void aston_x70_close(AstonX70Control *l)
 
 int aston_x70_feed(AstonX70Control *l, const uint8_t *p, uint32_t n)
 {
-    if (!l || !p || n < QCOM_QRTR_HEADER || u32(p) != 1 || u32(p + 8) != AstonX70ModemNode)
+    QcomQrtrFrame f;
+    if (!l || qcom_qrtr_decode(p, n, 1, &f) || f.src_node != AstonX70ModemNode || !f.size)
         return AstonX70Invalid;
-    uint32_t type = u32(p + 4), dest = u32(p + 24);
-    uint32_t size = u32(p + 20), body = n - QCOM_QRTR_HEADER;
-    if (size > body || (size != body && body - size != ((0u - size) & 3u))) return AstonX70Invalid;
+    const uint32_t type = f.type, dest = f.dst_node, size = f.size;
+    if (f.body - size != ((0u - size) & 3u) && (p[0] != 1 || f.body != size)) return AstonX70Invalid;
     int addressed = type == QCOM_QRTR_DATA || type == QCOM_QRTR_RESUME_TX;
     if (dest != AstonX70AppsNode && (dest != QCOM_QRTR_NODE_BROADCAST || addressed))
         return AstonX70Invalid;
-    if (!addressed && (u32(p + 12) != QCOM_QRTR_PORT_CTRL || u32(p + 28) != QCOM_QRTR_PORT_CTRL))
+    if (!addressed && (f.src_port != QCOM_QRTR_PORT_CTRL || f.dst_port != QCOM_QRTR_PORT_CTRL))
         return AstonX70Invalid;
-    if (addressed && (!u32(p + 12) || u32(p + 12) >= QCOM_QRTR_PORT_CTRL ||
-                      !u32(p + 28) || u32(p + 28) >= QCOM_QRTR_PORT_CTRL)) return AstonX70Invalid;
-    if (type == QCOM_QRTR_RESUME_TX && (size < 12 || u32(p + 36) != AstonX70ModemNode || u32(p + 40) != u32(p + 12)))
+    if (addressed && (!f.src_port || f.src_port >= QCOM_QRTR_PORT_CTRL ||
+                      !f.dst_port || f.dst_port >= QCOM_QRTR_PORT_CTRL)) return AstonX70Invalid;
+    if (type == QCOM_QRTR_RESUME_TX && (size < 20 || u32(f.data + 4) != AstonX70ModemNode ||
+                                        u32(f.data + 8) != f.src_port))
         return AstonX70Invalid;
     if (type != QCOM_QRTR_HELLO && !l->router.hello_received) return AstonX70Changed;
     if ((type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER) &&
-        (n < QCOM_QRTR_HEADER + 20 || u32(p + QCOM_QRTR_HEADER + 12) != AstonX70ModemNode))
+        (size < 20 || u32(f.data + 12) != AstonX70ModemNode))
         return AstonX70Invalid;
     int update = type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER;
     const QcomQrtrServer *old = update ? aston_x70_endpoint(l, AstonX70Uim) : 0;
     uint32_t uim_port = old ? old->port : 0;
-    if (qcom_qrtr_receive(&l->router, p, n)) return AstonX70Invalid;
+    if (qcom_qrtr_dispatch(&l->router, &f)) return AstonX70Invalid;
     if (type == QCOM_QRTR_BYE) aston_x70_close(l);
     if (update) {
         /* The UIM service may disappear while a refresh is outstanding or

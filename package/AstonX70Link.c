@@ -83,7 +83,7 @@ static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *dat
     AstonX70Link *l = context;
     if (channel != l->channel || !l->up) return;
     if (aston_x70_feed(&l->control, data, length)) {++l->bad; return;}
-    if (data[4] == QCOM_QRTR_BYE) {
+    if (!l->control.router.hello_received) {
         l->head = l->count = 0;
         l->scan = (AstonX70Scan){.result = AstonX70Changed};
         ++l->resets;

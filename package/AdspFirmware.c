@@ -67,7 +67,9 @@ static int mountPartition(void)
     if (gVolume) return 0;
     if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
     struct partition *p = IOMallocType(struct partition);
+    if (!p) return ENOMEM;
     FatVolume *v = IOMallocType(FatVolume);
+    if (!v) {IOFreeType(p, struct partition); return ENOMEM;}
     int rc = ENOENT;
     for (unsigned i = 0; i < 2 && rc; ++i) {
         uint64_t blocks = 0;
@@ -86,11 +88,15 @@ static int mountPartition(void)
 struct modem_image {
     QcomMdtSplit split;
     FatFile piece[QCOM_MDT_MAX_SEGMENTS];
+    FatCursor cursor;
+    int sequential;
 };
 
 static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
 {
     struct modem_image *m = context;
+    if (piece >= m->split.count || piece >= QCOM_MDT_MAX_SEGMENTS) return EIO;
+    if (m->sequential) return fat_read_next(gVolume, &m->piece[piece], offset, to, length, &m->cursor);
     return fat_read(gVolume, &m->piece[piece], offset, to, length);
 }
 
@@ -101,6 +107,9 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     if (rc) return rc;
     if (require_a && gMountedSlot != 1) return ENXIO;
     struct modem_image *m = IOMallocType(struct modem_image);
+    if (!m) return ENOMEM;
+    m->cursor = (FatCursor){0};
+    m->sequential = require_a;
     snprintf(path, sizeof path, "image/%s.b00", name);
     FatFile headers;
     rc = fat_open(gVolume, path, &headers);
@@ -108,6 +117,7 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     else if (rc) rc = EIO;
     else if (headers.size < 52 || headers.size > 64 * 1024) rc = EFTYPE;
     uint8_t *bytes = rc ? NULL : IOMallocData(headers.size);
+    if (!rc && !bytes) rc = ENOMEM;
     if (!rc && fat_read(gVolume, &headers, 0, bytes, headers.size)) rc = EIO;
     if (!rc && qcom_mdt_split(&m->split, bytes, headers.size)) rc = EFTYPE;
     if (!rc && require_a && m->split.piece[0].size != headers.size) rc = EFTYPE;
@@ -133,7 +143,13 @@ struct sheng_fw {
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 {
+    if (!path || !handle || !size) return EINVAL;
+    *handle = NULL;
+    *size = 0;
     struct sheng_fw *fw = IOMallocType(struct sheng_fw);
+    if (!fw) return ENOMEM;
+    fw->modem = NULL;
+    fw->vnode = NULLVP;
     int error;
     if (!strncmp(path, "modem_a:", 8)) {
         error = openModem(path + 8, &fw->modem, size, 1);

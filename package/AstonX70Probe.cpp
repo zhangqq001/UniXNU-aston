@@ -10,15 +10,38 @@
 #include <sys/errno.h>
 #include "AstonX70Firmware.h"
 #include "AstonX70Memory.h"
+#include "AstonX70Power.h"
 
 extern "C" {
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 void aston_x70_probe(const QcomSmem *smem, unsigned mode);
+void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver);
 extern uint64_t gPhysBase, gPhysSize;
 int32_t native_aston_x70_stats[16];
 int32_t native_aston_x70_memory[8];
+int32_t native_aston_x70_power[7];
+}
+
+// One retained reference, owned only by the board ADSP worker for the life of the node.
+static IORegistryEntry *powerEntry;
+
+extern "C" void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver)
+{
+    QcomRpmhWrite preview[12] = {};
+    const int count = lookup ? 0 : aston_x70_power_request(plan, flags, driver, preview, 12);
+    int32_t words[] = {1, lookup, (int32_t)plan->indices[0], (int32_t)plan->indices[1],
+                       (int32_t)plan->levels[0], (int32_t)plan->levels[1], (int32_t)flags, count};
+    if (powerEntry) powerEntry->setProperty("AstonX70Power", words, sizeof words);
+    // Only flags and preview status change after the first sample. Publish
+    // both in one word for the log reader. No physical addresses are logged.
+    int32_t *p = native_aston_x70_power;
+    if (!__atomic_load_n(p, __ATOMIC_RELAXED)) {
+        for (unsigned i = 1; i < 6; ++i) p[i] = words[i];
+    }
+    __atomic_store_n(p + 6, (int32_t)(flags | (uint32_t)(uint16_t)count << 16), __ATOMIC_RELEASE);
+    __atomic_store_n(p, 1, __ATOMIC_RELEASE);
 }
 
 static void memorySurvey()
@@ -83,6 +106,7 @@ extern "C" void aston_x70_probe(const QcomSmem *smem, unsigned mode)
                                               sizeof native_aston_x70_memory)) snapshot[15] = EIO;
         if (!entry->setProperty("AstonX70Stats", snapshot, sizeof snapshot) ||
             !entry->attachToParent(parent, gIOServicePlane)) snapshot[15] = EIO;
+        else if (mode == 2) {powerEntry = entry; entry = nullptr;}
     } else snapshot[15] = ENXIO;
     if (entry) entry->release();
     for (unsigned i = 1; i < 16; ++i) native_aston_x70_stats[i] = snapshot[i];

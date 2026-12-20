@@ -188,13 +188,32 @@ int fat_open(FatVolume *v, const char *path, FatFile *file)
 
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length)
 {
+    return fat_read_next(v, file, offset, to, length, NULL);
+}
+
+int fat_read_next(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length, FatCursor *cursor)
+{
     uint8_t *out = to;
-    if (!v || !file || !to) return FatReadError;
+    FatCursor previous = {0};
+    if (cursor) {
+        previous = *cursor;
+        *cursor = (FatCursor){0};
+    }
+    if (!v || !file || !to || !v->cluster_bytes) return FatReadError;
     if (file->directory) return FatIsDirectory;
     if (!fits(offset, length, file->size)) return FatRange;
     if (!length) return FatOk;
+    const uint64_t end = offset + length;
     uint32_t cluster = file->first_cluster, walked = 0;
-    for (uint64_t skip = offset / v->cluster_bytes; skip; --skip) {
+    uint64_t skip = offset / v->cluster_bytes;
+    if (skip >= v->clusters) return FatDamaged;
+    if (previous.volume == v && previous.file == file && previous.first == file->first_cluster &&
+        previous.size == file->size && previous.next_offset == offset && valid(v, previous.cluster)) {
+        cluster = previous.cluster;
+        walked = (uint32_t)skip;
+        skip = 0;
+    }
+    for (; skip; --skip) {
         if (!valid(v, cluster) || ++walked > v->clusters) return FatDamaged;
         const int rc = next_cluster(v, cluster, &cluster);
         if (rc) return rc;
@@ -218,6 +237,13 @@ int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_
         if (rc) return rc;
         out += take;
         length -= take;
+        if (cursor && !length && end < file->size) {
+            /* A chunk ending inside a cluster resumes in that cluster.
+             * At a boundary the next cluster may be noncontiguous. */
+            const uint32_t resume = end % v->cluster_bytes ? last : next;
+            if (valid(v, resume))
+                *cursor = (FatCursor){v, file, file->first_cluster, file->size, (uint32_t)end, resume};
+        }
         within = 0;
         cluster = next;
     }

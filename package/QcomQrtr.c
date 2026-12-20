@@ -118,13 +118,53 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     servers[q->remote_count++] = (QcomQrtrServer){service, instance, node, port};
 }
 
+int qcom_qrtr_decode(const uint8_t *packet, uint32_t length, int compact, QcomQrtrFrame *frame)
+{
+    if (!frame) return -1;
+    *frame = (QcomQrtrFrame){0};
+    if (!packet || length < 16) return -1;
+    QcomQrtrFrame f = {0};
+    uint32_t header = QCOM_QRTR_HEADER;
+    if (le32(packet) == 1 && length >= header) {
+        f.type = le32(packet + 4);
+        f.src_node = le32(packet + 8); f.src_port = le32(packet + 12);
+        f.confirm = le32(packet + 16); f.size = le32(packet + 20);
+        f.dst_node = le32(packet + 24); f.dst_port = le32(packet + 28);
+    } else if (compact && packet[0] == 3) {
+        /* OnePlus SM8550 net/qrtr/af_qrtr.c calls wire version 3 v2.
+         * The option byte counts extra header bytes, outside the QMI body. */
+        header = 16u + packet[3];
+        if (header > length || (packet[2] & ~1u)) return -1;
+        f.type = packet[1]; f.confirm = packet[2] & 1;
+        f.size = le32(packet + 4);
+        f.src_node = le16(packet + 8); f.src_port = le16(packet + 10);
+        f.dst_node = le16(packet + 12); f.dst_port = le16(packet + 14);
+        if (f.src_port == (uint16_t)QCOM_QRTR_PORT_CTRL) f.src_port = QCOM_QRTR_PORT_CTRL;
+        if (f.dst_port == (uint16_t)QCOM_QRTR_PORT_CTRL) f.dst_port = QCOM_QRTR_PORT_CTRL;
+        if (f.dst_node == UINT16_MAX) f.dst_node = QCOM_QRTR_NODE_BROADCAST;
+    } else return -1;
+    if (compact && f.dst_port == UINT16_MAX) f.dst_port = QCOM_QRTR_PORT_CTRL;
+    f.body = length - header;
+    if (f.size > f.body) return -1;
+    f.data = packet + header;
+    *frame = f;
+    return 0;
+}
+
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
-    if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
-    const uint32_t type = le32(packet + 4), src_node = le32(packet + 8), src_port = le32(packet + 12);
-    const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_port = le32(packet + 28);
-    if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
-    const uint8_t *data = packet + QCOM_QRTR_HEADER;
+    QcomQrtrFrame f;
+    if (!q) return -1;
+    if (qcom_qrtr_decode(packet, length, 0, &f)) {q->rx_bad++; return -1;}
+    return qcom_qrtr_dispatch(q, &f);
+}
+
+int qcom_qrtr_dispatch(QcomQrtr *q, const QcomQrtrFrame *frame)
+{
+    if (!q || !frame || !frame->data || frame->size > frame->body) return -1;
+    const uint32_t type = frame->type, src_node = frame->src_node, src_port = frame->src_port;
+    const uint32_t confirm = frame->confirm, size = frame->size, dst_port = frame->dst_port;
+    const uint8_t *data = frame->data;
     q->rx_packets++;
     if (type == QCOM_QRTR_DATA) {
         q->rx_data++;

@@ -135,6 +135,22 @@ int main(int argc, char **argv)
         uint8_t *got = malloc(expect_size);
         CHECK(fat_read(&v, &frag, 0, got, expect_size) == FatOk && !memcmp(got, expect, expect_size));
         CHECK(fat_read(&v, &frag, 12345, got, expect_size - 12345) == FatOk && !memcmp(got, expect + 12345, expect_size - 12345));
+        FatCursor cursor = {0};
+        const size_t chunks[] = {37, 512, 4096, 16384, 16407, 65536};
+        for (size_t i = 0; i < sizeof chunks / sizeof chunks[0]; ++i) {
+            memset(got, 0, expect_size);
+            for (size_t at = 0; at < expect_size; at += chunks[i]) {
+                size_t n = expect_size - at < chunks[i] ? expect_size - at : chunks[i];
+                CHECK(!fat_read_next(&v, &frag, at, got + at, n, &cursor));
+            }
+            CHECK(!cursor.file && !memcmp(got, expect, expect_size));
+        }
+        CHECK(!fat_read_next(&v, &frag, 65432, got, 901, &cursor));
+        CHECK(!fat_read_next(&v, &frag, 789, got, 997, &cursor) && !memcmp(got, expect + 789, 997));
+        CHECK(!fat_read_next(&v, &frag, 0, got, 1, &cursor));
+        CHECK(!fat_read_next(&v, &g, 1, got, 1, &cursor) && got[0] == headers[1]);
+        CHECK(!fat_read_next(&v, &frag, 2, got, 1000, &cursor) && !memcmp(got, expect + 2, 1000));
+        CHECK(fat_read_next(&v, &frag, expect_size, got, 1, &cursor) == FatRange && !cursor.file);
         free(got);
         free(expect);
     }
@@ -153,6 +169,9 @@ int main(int argc, char **argv)
         broken[entry] = 0x01;  /* cluster 1 (FAT16) or 0x0fff..01 (FAT32): not a data cluster */
         uint8_t *scratch = malloc(big.size);
         CHECK(fat_read(&w, &big, 0, scratch, big.size) == FatDamaged);
+        FatCursor cursor = {0};
+        CHECK(!fat_read_next(&w, &big, 0, scratch, w.cluster_bytes, &cursor));
+        CHECK(fat_read_next(&w, &big, w.cluster_bytes, scratch, 1, &cursor) == FatDamaged && !cursor.file);
         /* a chain that points back at itself still ends (wrong bytes are caught by the firmware's signature check, not here) */
         w.cached_sector = UINT64_MAX;
         if (w.fat32) {broken[entry] = (uint8_t)big.first_cluster; broken[entry + 1] = (uint8_t)(big.first_cluster >> 8);
