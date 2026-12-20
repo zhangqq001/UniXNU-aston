@@ -26,20 +26,47 @@ static void kick(void *context)
 }
 
 /* SMEM partition 0:1 has its own instance of each of these IDs. A preexisting
- * inbound item could belong to a live or retired peer. Leave it untouched. */
-static int empty(const AstonX70Edge *e)
+ * SMP2P item (435/428) or modem RX FIFO (480) could belong to a live or retired
+ * peer and must stay untouched. UEFI/XBL on PJE110 may preallocate the empty
+ * GLINK descriptor (478) and APPS TX FIFO (479) pair while MPSS is cold: allow
+ * reusing that pair only when both are valid and the other three are absent. */
+static int prealloc_valid(const AstonX70Edge *e, uint32_t off, uint32_t size)
 {
-    const uint16_t ids[] = {AstonX70Inbound, AstonX70Outbound, AstonX70Desc, AstonX70Tx, AstonX70Rx};
+    return !(off & 7) && off >= e->part.offset + 32 && off <= e->part.offset + e->part.size &&
+           size <= e->part.offset + e->part.size - off;
+}
+static int check_edge(AstonX70Edge *e, int *reuse_glink)
+{
+    const uint16_t forbidden[] = {AstonX70Inbound, AstonX70Outbound, AstonX70Rx};
     uint32_t off, size;
-    for (unsigned i = 0; i < sizeof ids / sizeof ids[0]; ++i) {
-        int rc = qcom_smem_find(&e->smem, &e->part, ids[i], &off, &size);
+    for (unsigned i = 0; i < sizeof forbidden / sizeof forbidden[0]; ++i) {
+        int rc = qcom_smem_find(&e->smem, &e->part, forbidden[i], &off, &size);
         if (rc == QcomSmemOk) return AstonX70Busy;
         if (rc != QcomSmemMissing) return AstonX70Invalid;
     }
+    uint32_t desc_off = 0, desc_size = 0, tx_off = 0, tx_size = 0;
+    int drc = qcom_smem_find(&e->smem, &e->part, AstonX70Desc, &desc_off, &desc_size);
+    int trc = qcom_smem_find(&e->smem, &e->part, AstonX70Tx, &tx_off, &tx_size);
+    if (drc == QcomSmemOk && trc == QcomSmemOk) {
+        if (desc_size != AstonX70DescriptorBytes || tx_size < 4096 || (tx_size & 7) ||
+            !prealloc_valid(e, desc_off, desc_size) || !prealloc_valid(e, tx_off, tx_size))
+            return AstonX70Invalid;
+        e->desc_offset = desc_off;
+        e->tx_offset = tx_off;
+        e->tx_bytes = tx_size;
+        *reuse_glink = 1;
+    } else if (drc == QcomSmemMissing && trc == QcomSmemMissing) {
+        e->tx_bytes = AstonX70FifoBytes;
+        *reuse_glink = 0;
+    } else if (drc == QcomSmemOk || trc == QcomSmemOk) {
+        return AstonX70Busy;
+    } else {
+        return AstonX70Invalid;
+    }
     uint32_t low = qcom_smem_read32(&e->smem, e->part.offset + 12);
     uint32_t high = qcom_smem_read32(&e->smem, e->part.offset + 16);
-    /* Three 16-byte uncached item headers, data rounded up to eight. */
-    uint32_t need = 3 * 16 + ((QCOM_SMP2P_ITEM_BYTES + 7) & ~7u) + AstonX70DescriptorBytes + AstonX70FifoBytes;
+    uint32_t need = 16 + ((QCOM_SMP2P_ITEM_BYTES + 7) & ~7u);
+    if (!*reuse_glink) need += 2 * 16 + AstonX70DescriptorBytes + AstonX70FifoBytes;
     if (low < 32 || (low & 7) || high > e->part.size || high < low || need > high - low) return AstonX70Invalid;
     return AstonX70Ok;
 }
@@ -59,11 +86,13 @@ int aston_x70_edge_prepare(AstonX70Edge *e, const QcomSmem *s, uint8_t *storage,
     if (e->phase != AstonX70EdgeNew) return AstonX70Busy;
     e->smem = *s;
     if (qcom_smem_partition(&e->smem, QCOM_SMEM_HOST_APPS, AstonX70Peer, &e->part)) return AstonX70Invalid;
-    int rc = empty(e);
+    int reuse_glink = 0;
+    int rc = check_edge(e, &reuse_glink);
     if (rc) return rc;
-    if (own(e, AstonX70Outbound, QCOM_SMP2P_ITEM_BYTES, &e->out_offset) ||
-        own(e, AstonX70Desc, AstonX70DescriptorBytes, &e->desc_offset) ||
-        own(e, AstonX70Tx, AstonX70FifoBytes, &e->tx_offset)) return stop(e, AstonX70Transport);
+    if (own(e, AstonX70Outbound, QCOM_SMP2P_ITEM_BYTES, &e->out_offset)) return stop(e, AstonX70Transport);
+    if (!reuse_glink &&
+        (own(e, AstonX70Desc, AstonX70DescriptorBytes, &e->desc_offset) ||
+         own(e, AstonX70Tx, AstonX70FifoBytes, &e->tx_offset))) return stop(e, AstonX70Transport);
     volatile uint32_t *smp = (volatile uint32_t *)(s->base + e->out_offset);
     qcom_smp2p_init_out(&e->smp, smp, QCOM_SMEM_HOST_APPS, AstonX70Peer);
     if (qcom_smp2p_add_entry(&e->smp, "master-kernel") != 0 ||
@@ -71,7 +100,8 @@ int aston_x70_edge_prepare(AstonX70Edge *e, const QcomSmem *s, uint8_t *storage,
     /* qcom_glink_smem descriptor layout. Apps owns TX head and RX tail.
      * The peer publishes FIFO 1 after boot, possibly much later than SMP2P. */
     volatile uint32_t *d = (volatile uint32_t *)(s->base + e->desc_offset);
-    QcomGlinkFifo tx = {d + 1, d, s->base + e->tx_offset, AstonX70FifoBytes};
+    for (unsigned i = 0; i < 4; ++i) d[i] = 0;
+    QcomGlinkFifo tx = {d + 1, d, s->base + e->tx_offset, e->tx_bytes};
     QcomGlinkFifo rx = {d + 3, d + 2, 0, 0};
     qcom_glink_init(&e->glink, tx, rx, kick, e);
     rc = aston_x70_attach(&e->link, &e->glink, storage, capacity);

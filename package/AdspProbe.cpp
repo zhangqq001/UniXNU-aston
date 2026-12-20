@@ -27,6 +27,7 @@ extern "C" {
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "AstonX70Power.h"
+#include "AstonX70Firmware.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -37,6 +38,12 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 void aston_x70_probe(const QcomSmem *smem, unsigned mode);
 void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver);
+void aston_x70_boot_start(const QcomSmem *smem, const AstonX70Power *plan);
+int sheng_adsp_modem_power(const AstonX70Power *plan, int enable);
+int sheng_adsp_smem_lock(void);
+void sheng_adsp_smem_unlock(void);
+void sheng_adsp_ipcc_ring(uint32_t client, uint32_t signal);
+void sheng_adsp_ipcc_attach_mpss(void (*wake_fn)(uint32_t bits));
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -60,7 +67,7 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvModemPower = 32;
 constexpr unsigned kClients = 4, kQueue = 8;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -120,9 +127,10 @@ void wake(uint32_t bits) {
     thread_wakeup((event_t)&gPending);
 }
 
+void (*volatile gMpssWake)(uint32_t bits);
 // ---- interrupts: acknowledge, record, wake ----
 void ipccIrq(void *) {
-    uint32_t bits = 0;
+    uint32_t bits = 0, mpssBits = 0;
     for (unsigned n = 0; n < 32; ++n) {
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
@@ -130,9 +138,15 @@ void ipccIrq(void *) {
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
+        else if (id == qcom_ipcc_id(AstonX70IpccClient, AstonX70Smp2pSignal)) mpssBits |= 1u;
+        else if (id == qcom_ipcc_id(AstonX70IpccClient, AstonX70GlinkSignal)) mpssBits |= 2u;
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
+    if (mpssBits) {
+        void (*fn)(uint32_t) = __atomic_load_n(&gMpssWake, __ATOMIC_ACQUIRE);
+        if (fn) fn(mpssBits);
+    }
 }
 void rscIrq(void *) {
     const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
@@ -237,8 +251,15 @@ QcomRpmhResource gLcx, gLmx;
 // without opening another mailbox, claiming a TCS or applying a modem vote.
 AstonX70Power gModemPlan;
 int gModemLookup;
-bool gModemSurvey, gReleaseAck;
+unsigned gX70Mode;
+bool gModemSurvey, gModemBootStarted, gReleaseAck;
+struct ModemPowerReq {
+    IOLock *lock;
+    int pending, done, enable, result;
+    AstonX70Power plan;
+} gModemReq;
 int gTcs = -1;
+void serviceModemPower();
 
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are 0
 // to 2 (tcs-config lists the active type first); the WiFi bring-up sends through TCS 0, so the two never share one. A request whose done
@@ -407,6 +428,7 @@ void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
+    if (bits & kEvModemPower) serviceModemPower();
 }
 // Runs events until done() holds or ms pass; returns done().
 template <typename F> bool waitUntil(uint32_t ms, F done) {
@@ -420,6 +442,64 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
         service(waitEvents((uint32_t)(left / 1000000) + 1));
     }
     return true;
+}
+
+// Runs on adspThread only: votes modem cx.lvl/mss.lvl on TCS 1 and (when enabling)
+// sends AOSS load_state modem:on over the shared QMP mailbox.
+int applyModemPower(const AstonX70Power *plan, int enable) {
+    if (!gHandedOver || !gReleaseAck) return -16;
+    if (!enable) {
+        const uint32_t addrs[2] = {plan->addresses[0], plan->addresses[1]}, vals[2] = {0, 0};
+        QcomRpmhWrite writes[16];
+        const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addrs, vals, 2, writes, 16);
+        if (!n) return -22;
+        __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+        for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+        uint64_t deadline;
+        clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+        while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline)
+            service(waitEvents(20));
+        const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+        return 0;
+    }
+    const uint32_t addrs[2] = {plan->addresses[0], plan->addresses[1]};
+    const uint32_t vals[2] = {plan->indices[0], plan->indices[1]};
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addrs, vals, 2, writes, 16);
+    if (!n) return -22;
+    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    uint64_t deadline;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline)
+        service(waitEvents(20));
+    bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0;
+    if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;
+    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    if (gQmp.state != QcomQmpOpen) return -16;
+    if (qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: modem, val: on}") != QcomQmpSending) return -16;
+    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;})) {
+        qcom_qmp_abandon(&gQmp);
+        return -60;
+    }
+    return gQmp.state == QcomQmpOpen ? 0 : -5;
+}
+void serviceModemPower() {
+    if (!gModemReq.lock) return;
+    IOLockLock(gModemReq.lock);
+    if (!gModemReq.pending) {IOLockUnlock(gModemReq.lock); return;}
+    const AstonX70Power plan = gModemReq.plan;
+    const int enable = gModemReq.enable;
+    gModemReq.pending = 0;
+    IOLockUnlock(gModemReq.lock);
+    const int rc = applyModemPower(&plan, enable);
+    IOLockLock(gModemReq.lock);
+    gModemReq.result = rc;
+    gModemReq.done = 1;
+    IOLockWakeup(gModemReq.lock, &gModemReq.done, false);
+    IOLockUnlock(gModemReq.lock);
 }
 
 // ---- client glue (DSP thread side) ----
@@ -544,7 +624,10 @@ bool start() {
     if (rc) {note("fw: ", path); fail(StFirmware, rc); return false;}
     // UFS is ready. Use its single-threaded FAT reader before the first ADSP power or interrupt operation.
     unsigned x70 = 0;
-    if (PE_parse_boot_argn("ax70", &x70, sizeof x70) && (x70 == 1 || x70 == 2)) aston_x70_probe(&gSmem, x70);
+    if (PE_parse_boot_argn("ax70", &x70, sizeof x70) && x70 >= 1 && x70 <= 3) {
+        gX70Mode = x70;
+        aston_x70_probe(&gSmem, x70 >= 2 ? 2 : 1);
+    }
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
     stage(StFirmware);
     if (native_adsp_stats[3] > 0) {fail(StFirmware, -114); release(dtb); release(adsp); return false;}  // running already: left alone
@@ -578,7 +661,7 @@ bool start() {
         qcom_rpmh_level_index(&gLcx, 0xffffffffu, &lcx) || qcom_rpmh_level_index(&gLmx, 0xffffffffu, &lmx)) {
         fail(StRails, -2); release(dtb); release(adsp); return false;
     }
-    if (x70 == 2) {
+    if (x70 >= 2) {
         gModemLookup = aston_x70_power_lookup(db, kCmdDbSize, &gModemPlan);
         gModemSurvey = true;
     }
@@ -660,6 +743,10 @@ void adspThread(void *, wait_result_t) {
                 aston_x70_report_power(&gModemPlan, gModemLookup, flags, (uint32_t)native_adsp_stats[6]);
                 previous = flags;
             }
+            if (gX70Mode == 3 && !gModemBootStarted && gModemLookup == 0 && flags == AstonX70OwnerMask) {
+                gModemBootStarted = true;
+                aston_x70_boot_start(&gSmem, &gModemPlan);
+            }
         }
         if (!started) return;
         bool pending = false;
@@ -707,10 +794,40 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
+extern "C" int sheng_adsp_modem_power(const AstonX70Power *plan, int enable) {
+    if (!plan || !gModemReq.lock) return -16;
+    IOLockLock(gModemReq.lock);
+    if (gModemReq.pending) {IOLockUnlock(gModemReq.lock); return -16;}
+    gModemReq.plan = *plan;
+    gModemReq.enable = enable;
+    gModemReq.done = 0;
+    gModemReq.result = -60;
+    gModemReq.pending = 1;
+    IOLockUnlock(gModemReq.lock);
+    wake(kEvModemPower);
+    IOLockLock(gModemReq.lock);
+    while (!gModemReq.done) IOLockSleep(gModemReq.lock, &gModemReq.done, THREAD_UNINT);
+    const int rc = gModemReq.result;
+    IOLockUnlock(gModemReq.lock);
+    return rc;
+}
+extern "C" int sheng_adsp_smem_lock(void) {return gSmemW.va ? (lockSmem() ? 0 : -16) : -19;}
+extern "C" void sheng_adsp_smem_unlock(void) {if (gSmemW.va) unlockSmem();}
+extern "C" void sheng_adsp_ipcc_ring(uint32_t client, uint32_t signal) {if (gIpcc.va) ring(client, signal);}
+extern "C" void sheng_adsp_ipcc_attach_mpss(void (*wake_fn)(uint32_t bits)) {
+    if (!gIpcc.va || !gIrq) return;
+    __atomic_store_n(&gMpssWake, wake_fn, __ATOMIC_RELEASE);
+    if (wake_fn) {
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(AstonX70IpccClient, AstonX70Smp2pSignal));
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, qcom_ipcc_id(AstonX70IpccClient, AstonX70GlinkSignal));
+    }
+}
+
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("sheng-adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
+    gModemReq.lock = IOLockAlloc();
     if (gClientLock && mode >= 2) sheng_qrtr_start();  // the router link registers before the DSP can open it
     thread_t thread = nullptr;
     if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}

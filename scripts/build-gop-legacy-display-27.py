@@ -522,7 +522,7 @@ FONT = Path(os.environ.get('UNIXNU_UEFI') or ROOT / 'uefi-sheng') / 'Silicon/Sil
 require((FONT / 'Font.h').exists(), 'Mu-Silicium FrameBufferSerialPortLib/Font.h (UNIXNU_UEFI)')
 for stem, extra in [('AstonBootScreen', ('-I', str(FONT))), ('AstonDisplayWindow', ()), ('AstonStorageTraits', ()), ('AstonPanel', ()), ('AstonDisplaySurvey', ()), ('CpuFreqProbe', ())] +                    ([('WifiProbe', ('-I', str(WIFI / 'include')))] if WITH_WIFI else []) + [
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ()), ('AstonX70Probe', ()), ('AudioProbe', ()), ('AstonCameraProbe', ()),
+                    ('AdspProbe', ()), ('AstonX70Probe', ()), ('AstonX70Boot', ()), ('AudioProbe', ()), ('AstonCameraProbe', ()),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('BatteryProbe', ()),
                     # GPU power, GMU and the Metal accelerator publication (sheng-gpu-power, sheng-gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
@@ -539,7 +539,7 @@ for stem, extra in ([('WifiNet', ('-I', str(WIFI / 'include')))] if WITH_WIFI el
 # and power off through PSCI.
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr',
              'AstonX70Firmware', 'AstonX70Memory', 'AstonX70Control', 'AstonX70Link', 'AstonX70Edge', 'AstonX70Power',
-             'AstonX70Rmtfs', 'AstonX70Data',
+             'AstonX70Rmtfs', 'AstonX70Data', 'AstonX70Scm',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'MhiBoot', 'GeniI2c', 'AstonGaugeBus', 'AstonGauge',
              'AstonHaltRestart', 'AstonSocBackup'):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))

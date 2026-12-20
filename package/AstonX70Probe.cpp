@@ -19,14 +19,38 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
 void sheng_fw_close(void *handle);
 void aston_x70_probe(const QcomSmem *smem, unsigned mode);
 void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver);
+bool aston_x70_ready_for_boot(void);
+void aston_x70_publish_boot(const int32_t words[24]);
 extern uint64_t gPhysBase, gPhysSize;
 int32_t native_aston_x70_stats[16];
 int32_t native_aston_x70_memory[8];
 int32_t native_aston_x70_power[7];
+int32_t native_aston_x70_boot[24];
 }
 
 // One retained reference, owned only by the board ADSP worker for the life of the node.
 static IOService *powerEntry;
+
+extern "C" bool aston_x70_ready_for_boot(void)
+{
+    return __atomic_load_n(&native_aston_x70_stats[0], __ATOMIC_ACQUIRE) == 1 &&
+           native_aston_x70_stats[1] == 0 &&
+           (native_aston_x70_stats[2] & ~0x0c) == 0 &&
+           native_aston_x70_stats[5] == 0 &&
+           native_aston_x70_stats[8] == 0 &&
+           native_aston_x70_stats[11] == 0 &&
+           native_aston_x70_memory[0] == 1 &&
+           native_aston_x70_memory[1] == 0 &&
+           native_aston_x70_memory[5] == 0x400000;
+}
+
+extern "C" void aston_x70_publish_boot(const int32_t words[24])
+{
+    if (!words) return;
+    if (powerEntry) powerEntry->setProperty("AstonX70Boot", const_cast<int32_t *>(words), 24 * sizeof(int32_t));
+    for (unsigned i = 1; i < 24; ++i) native_aston_x70_boot[i] = words[i];
+    __atomic_store_n(&native_aston_x70_boot[0], words[0], __ATOMIC_RELEASE);
+}
 
 extern "C" void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver)
 {

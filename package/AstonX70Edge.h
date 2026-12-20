@@ -26,7 +26,7 @@ typedef struct {
     void *context;
     uint64_t start_ms, last_ms;
     uint32_t phase, slave, ready_seen, handover_seen, incoming_flags;
-    uint32_t tx_offset, desc_offset, out_offset, rx_offset, in_offset, rx_bytes;
+    uint32_t tx_offset, tx_bytes, desc_offset, out_offset, rx_offset, in_offset, rx_bytes;
     int error;
 } AstonX70Edge;
 

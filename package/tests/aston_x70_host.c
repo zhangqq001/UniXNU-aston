@@ -7,6 +7,7 @@
 #include "../AstonX70Memory.h"
 #include "../AstonX70Power.h"
 #include "../AstonX70Data.h"
+#include "../AstonX70Scm.h"
 #include "../QcomQmp.h"
 #include "../AstonX70Firmware.h"
 #include "../QcomSmp2p.h"
@@ -943,12 +944,114 @@ static void replay(void)
            l.router.remote_count, count, lost);
 }
 
+static void test_edge_prealloc(void)
+{
+    static uint32_t words[0x40000 / 4];
+    static uint8_t buffers[AstonX70IntentBytes * AstonX70Intents];
+    static AstonX70Edge e;
+    unsigned bells[3] = {0};
+    QcomSmem s = {(volatile uint8_t *)words, sizeof words};
+    QcomSmemPartition part;
+    uint32_t *toc = words + (sizeof words - 4096) / 4, *p = words + 0x1000 / 4;
+    const uint32_t sizes[2] = {16384, 32768};
+    for (unsigned k = 0; k < 2; ++k) {
+        memset(words, 0, sizeof words);
+        memset(&e, 0, sizeof e);
+        toc[0] = 0x434f5424; toc[1] = 1; toc[2] = 1;
+        toc[8] = 0x1000; toc[9] = 0x18000; toc[11] = 1; toc[12] = 64;
+        p[0] = 0x54525024; p[1] = 1; p[2] = p[4] = 0x18000; p[3] = 32;
+        CHECK(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, AstonX70Peer, &part));
+        CHECK(!qcom_smem_alloc(&s, &part, AstonX70Desc, AstonX70DescriptorBytes));
+        CHECK(!qcom_smem_alloc(&s, &part, AstonX70Tx, sizes[k]));
+        uint32_t doff = 0, dsz = 0;
+        CHECK(!qcom_smem_find(&s, &part, AstonX70Desc, &doff, &dsz));
+        /* Stale descriptor words must be cleared when reusing the preallocated pair. */
+        qcom_smem_write32(&s, doff, 123);
+        qcom_smem_write32(&s, doff + 4, 456);
+        qcom_smem_write32(&s, doff + 8, 789);
+        qcom_smem_write32(&s, doff + 12, 321);
+        CHECK(!aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells));
+        CHECK(e.tx_bytes == sizes[k] && e.glink.tx.length == sizes[k]);
+        CHECK(qcom_smem_read32(&s, doff) == 0 && qcom_smem_read32(&s, doff + 4) == 0 &&
+              qcom_smem_read32(&s, doff + 8) == 0 && qcom_smem_read32(&s, doff + 12) == 0);
+        aston_x70_edge_stop(&e);
+    }
+    /* Forbidden preexisting items (435, 428, 480) must still return Busy. */
+    const uint16_t forbidden[3] = {AstonX70Inbound, AstonX70Outbound, AstonX70Rx};
+    for (unsigned i = 0; i < 3; ++i) {
+        memset(words, 0, sizeof words);
+        memset(&e, 0, sizeof e);
+        toc[0] = 0x434f5424; toc[1] = 1; toc[2] = 1;
+        toc[8] = 0x1000; toc[9] = 0x18000; toc[11] = 1; toc[12] = 64;
+        p[0] = 0x54525024; p[1] = 1; p[2] = p[4] = 0x18000; p[3] = 32;
+        CHECK(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, AstonX70Peer, &part));
+        CHECK(!qcom_smem_alloc(&s, &part, AstonX70Desc, AstonX70DescriptorBytes));
+        CHECK(!qcom_smem_alloc(&s, &part, AstonX70Tx, 16384));
+        CHECK(!qcom_smem_alloc(&s, &part, forbidden[i], QCOM_SMP2P_ITEM_BYTES));
+        CHECK(aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells) == AstonX70Busy);
+    }
+    /* 478 without 479 must fail with Busy; wrong 478 size must fail with Invalid. */
+    memset(words, 0, sizeof words);
+    memset(&e, 0, sizeof e);
+    toc[0] = 0x434f5424; toc[1] = 1; toc[2] = 1;
+    toc[8] = 0x1000; toc[9] = 0x18000; toc[11] = 1; toc[12] = 64;
+    p[0] = 0x54525024; p[1] = 1; p[2] = p[4] = 0x18000; p[3] = 32;
+    CHECK(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, AstonX70Peer, &part));
+    CHECK(!qcom_smem_alloc(&s, &part, AstonX70Desc, AstonX70DescriptorBytes));
+    CHECK(aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells) == AstonX70Busy);
+    memset(words, 0, sizeof words);
+    memset(&e, 0, sizeof e);
+    toc[0] = 0x434f5424; toc[1] = 1; toc[2] = 1;
+    toc[8] = 0x1000; toc[9] = 0x18000; toc[11] = 1; toc[12] = 64;
+    p[0] = 0x54525024; p[1] = 1; p[2] = p[4] = 0x18000; p[3] = 32;
+    CHECK(!qcom_smem_partition(&s, QCOM_SMEM_HOST_APPS, AstonX70Peer, &part));
+    CHECK(!qcom_smem_alloc(&s, &part, AstonX70Desc, 16));
+    CHECK(!qcom_smem_alloc(&s, &part, AstonX70Tx, 16384));
+    CHECK(aston_x70_edge_prepare(&e, &s, buffers, sizeof buffers, edge_ring, bells) == AstonX70Invalid);
+}
+
+static uint64_t read64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+
+static void test_scm(void)
+{
+    uint8_t blk[ASTON_X70_SCM_BLOCK_BYTES];
+    AstonX70ScmCall call;
+    memset(blk, 0xaa, sizeof blk);
+    CHECK(!aston_x70_scm_assign_dsm(blk, sizeof blk, 0xd1010000ULL, &call));
+    CHECK(call.function == 0x42000c16u && call.arginfo == 0x1117u);
+    CHECK(call.x2 == 0xd1010040ULL && call.x3 == 16u && call.x4 == 0xd1010000ULL && call.x5 == 0xd1010100ULL);
+    CHECK(read32(blk + 0) == ASTON_X70_VMID_HLOS);
+    CHECK(read64(blk + 64) == AstonX70DsmBase && read64(blk + 72) == AstonX70DsmSize);
+    CHECK(read32(blk + 128) == ASTON_X70_VMID_MSS_MSA && read32(blk + 132) == ASTON_X70_PERM_RW);
+    CHECK(read64(blk + 256) == 4 && read64(blk + 264) == 0xd1010080ULL && read64(blk + 272) == 24);
+    for (unsigned i = 280; i < sizeof blk; ++i) CHECK(blk[i] == 0);
+
+    CHECK(!aston_x70_scm_assign_rmtfs(blk, sizeof blk, 0xd1010000ULL, 0xd1080000ULL, &call));
+    CHECK(read64(blk + 64) == 0xd1080000ULL && read64(blk + 72) == AstonX70RmtfsWindow);
+    CHECK(read32(blk + 128) == ASTON_X70_VMID_HLOS && read32(blk + 132) == ASTON_X70_PERM_RW);
+    CHECK(read32(blk + 152) == ASTON_X70_VMID_MSS_MSA && read32(blk + 156) == ASTON_X70_PERM_RW);
+    CHECK(read64(blk + 256) == 4 && read64(blk + 264) == 0xd1010080ULL && read64(blk + 272) == 48);
+
+    CHECK(aston_x70_scm_assign_dsm(blk, sizeof blk - 1, 0xd1010000ULL, &call) < 0);
+    CHECK(aston_x70_scm_assign_dsm(blk, sizeof blk, 0xd1010020ULL, &call) < 0);
+    CHECK(aston_x70_scm_assign_dsm(blk, sizeof blk, 0x100000000ULL, &call) < 0);
+    CHECK(aston_x70_scm_assign_rmtfs(blk, sizeof blk, 0xd1010000ULL, 0xd0ff0000ULL, &call) < 0);
+    CHECK(aston_x70_scm_assign_rmtfs(blk, sizeof blk, 0xd1010000ULL, 0xd1200000ULL, &call) < 0);
+}
+
 int main(int argc, char **argv)
 {
     test_parser(); test_router(); test_firmware(); test_survey(); test_link(); test_credit(0); test_credit(1);
     for (unsigned i = 0; i < 4; ++i) test_edge(i,NULL,0);
     const QcomQrtrServer demo[] = {{1,1,0,40},{2,1,0,41},{3,1,0,42},{11,1,0,43},{26,1,0,44}};
     test_edge(4,demo,sizeof demo/sizeof demo[0]);
+    test_edge_prealloc();
+    test_scm();
     test_memory();
     test_power();
     test_radio_gets();
