@@ -2,10 +2,10 @@
 #include "AstonX70Control.h"
 
 /* QMI service, message and required response TLV. Keep the request set closed.
- * See libqmi data/qmi-service-{uim,nas,wds,dms}.json for the public wire layouts. */
+ * See libqmi data/qmi-service-{uim,nas,wds,dms,wda}.json for the public wire layouts. */
 static const struct {uint16_t service, id; uint8_t tag;} requests[AstonX70QueryCount] = {
     {AstonX70Uim, 0x002f, 0x10}, {AstonX70Nas, 0x0024, 1}, {AstonX70Wds, 0x0022, 1},
-    {AstonX70Dms, 0x002d, 1}, {AstonX70Nas, 0x004f, 0x14}
+    {AstonX70Dms, 0x002d, 1}, {AstonX70Nas, 0x004f, 0x14}, {AstonX70Wda, 0x0021, 0x11}
 };
 static uint16_t u16(const uint8_t *p) {return (uint16_t)(p[0] | (uint16_t)p[1] << 8);}
 static uint32_t u32(const uint8_t *p) {return u16(p) | (uint32_t)u16(p + 2) << 16;}
@@ -44,6 +44,35 @@ static int cards(const uint8_t *v, uint32_t n, AstonX70Status *out)
         }
     }
     return at == n ? AstonX70Ok : AstonX70Invalid;
+}
+
+/* Called after the complete TLV stream and operation result have been checked.
+ * Keep unreported limits zero. Never guess a protocol from the SoC model. */
+static int data_format(const QcomQmiMessage *m, AstonX70Format *out)
+{
+    AstonX70Format f = {0};
+    uint32_t *const fields[] = {&f.link, &f.ul_protocol, &f.dl_protocol, 0, &f.dl_packets,
+                                &f.dl_bytes, &f.ul_packets, &f.ul_bytes, 0, &f.dl_min_pad};
+    unsigned seen = 0;
+    for (uint32_t at = 0; at < m->length;) {
+        unsigned tag = m->tlvs[at], n = u16(m->tlvs + at + 1);
+        const uint8_t *v = m->tlvs + at + 3;
+        at += 3 + n;
+        if (tag < 0x10 || tag > 0x1a) continue;
+        unsigned flag = 1u << (tag - 0x10);
+        if (seen & flag) return AstonX70Invalid;
+        seen |= flag;
+        if (tag == 0x10) {
+            if (n != 1 || *v > 1) return AstonX70Invalid;
+            f.qos = *v;
+        } else if (fields[tag - 0x11]) {
+            if (n != 4) return AstonX70Invalid;
+            *fields[tag - 0x11] = u32(v);
+        }
+    }
+    if ((seen & 15) != 15) return AstonX70Invalid;
+    *out = f;
+    return AstonX70Ok;
 }
 
 static int decode(unsigned query, uint16_t transaction, const uint8_t *data, uint32_t length,
@@ -87,6 +116,8 @@ static int decode(unsigned query, uint16_t transaction, const uint8_t *data, uin
         if (bytes < 5 || bytes != 5u + value[4] || value[0] > 4 || value[2] > 2) return AstonX70Invalid;
         next.registration = value[0];
         next.packet_attach = value[2];
+    } else if (query == AstonX70DataFormat) {
+        if (data_format(&msg, &next.format)) return AstonX70Invalid;
     } else if (query == AstonX70OperatingMode) {
         if (bytes != 1 || (value[0] > 7 && value[0] != AstonX70ModeUnknown)) return AstonX70Invalid;
         next.mode = value[0];
@@ -142,6 +173,8 @@ static void invalidate(AstonX70Control *l, unsigned i)
         l->status.card_count = l->status.card_state[0] = l->status.card_state[1] = 0;
     } else if (i == AstonX70Registration) {
         l->status.registration = l->status.packet_attach = 0;
+    } else if (i == AstonX70DataFormat) {
+        l->status.format = (AstonX70Format){0};
     } else if (i == AstonX70OperatingMode) {
         l->status.mode = AstonX70ModeUnknown;
     } else if (i == AstonX70SignalInfo) {

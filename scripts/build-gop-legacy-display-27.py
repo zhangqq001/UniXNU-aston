@@ -539,7 +539,7 @@ for stem, extra in ([('WifiNet', ('-I', str(WIFI / 'include')))] if WITH_WIFI el
 # and power off through PSCI.
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr',
              'AstonX70Firmware', 'AstonX70Memory', 'AstonX70Control', 'AstonX70Link', 'AstonX70Edge', 'AstonX70Power',
-             'AstonX70Rmtfs',
+             'AstonX70Rmtfs', 'AstonX70Data',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'MhiBoot', 'GeniI2c', 'AstonGaugeBus', 'AstonGauge',
              'AstonHaltRestart', 'AstonSocBackup'):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))

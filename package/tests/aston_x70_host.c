@@ -847,6 +847,7 @@ static void replay(void)
         CHECK(aston_x70_endpoint(&l, required[i]));
         if (qcom_qrtr_find_remote(&old, required[i]) < 0) lost++;
     }
+    CHECK(aston_x70_endpoint(&l, AstonX70Wda) && aston_x70_endpoint(&small, AstonX70Wda));
     printf("PASS PJE110 replay: %u/%u services on both header formats, all six endpoints, default table lost %u endpoints\n",
            l.router.remote_count, count, lost);
 }
