@@ -1431,7 +1431,9 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
   int found = 0;
   const size_t length = strlen (name);
   for (uint32_t l = 0; l < 6 && !found; ++l) {
-    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
+    IOReturn gpt = hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer);
+    if (gpt == kIOReturnNotReady) gpt = hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer);
+    if (gpt != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
     uint64_t entriesLba;
     uint32_t count, size;
     memcpy (&entriesLba, buffer + 72, 8);

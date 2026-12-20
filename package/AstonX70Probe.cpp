@@ -26,7 +26,7 @@ int32_t native_aston_x70_power[7];
 }
 
 // One retained reference, owned only by the board ADSP worker for the life of the node.
-static IORegistryEntry *powerEntry;
+static IOService *powerEntry;
 
 extern "C" void aston_x70_report_power(const AstonX70Power *plan, int lookup, unsigned flags, uint32_t driver)
 {
@@ -99,15 +99,18 @@ extern "C" void aston_x70_probe(const QcomSmem *smem, unsigned mode)
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     snapshot[14] = (int32_t)(ns / 1000000);
     // This is a diagnostic entry only. Do not publish AppleBaseband or a mobile network interface.
-    IORegistryEntry *entry = new IORegistryEntry;
-    IORegistryEntry *parent = IOService::getPlatform();
+    IOService *entry = new IOService;
+    IOService *parent = IOService::getServiceRoot();
     if (entry && parent && entry->init()) {
         entry->setName("AstonX70");
         if (mode == 2 && !entry->setProperty("AstonX70Memory", native_aston_x70_memory,
                                               sizeof native_aston_x70_memory)) snapshot[15] = EIO;
         if (!entry->setProperty("AstonX70Stats", snapshot, sizeof snapshot) ||
-            !entry->attachToParent(parent, gIOServicePlane)) snapshot[15] = EIO;
-        else if (mode == 2) {powerEntry = entry; entry = nullptr;}
+            !entry->attach(parent)) snapshot[15] = EIO;
+        else {
+            entry->registerService();
+            if (mode == 2) {powerEntry = entry; entry = nullptr;}
+        }
     } else snapshot[15] = ENXIO;
     if (entry) entry->release();
     for (unsigned i = 1; i < 16; ++i) native_aston_x70_stats[i] = snapshot[i];

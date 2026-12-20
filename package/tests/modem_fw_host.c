@@ -180,6 +180,11 @@ int main(int argc, char **argv)
         (void)fat_read(&w, &big, 0, scratch, big.size);
         free(scratch);
     }
+    /* truncated backing partition: usable clusters are clamped, and a volume without data sectors is rejected */
+    const uint64_t shrunk = v.data_offset + (uint64_t)(v.clusters - 1) * v.cluster_bytes;
+    CHECK(fat_mount(&w, shrunk, disk_read, &bad) == FatOk && w.clusters == v.clusters - 1);
+    CHECK(fat_mount(&w, v.data_offset, disk_read, &bad) == FatNotFat);
+    CHECK(fat_mount(&w, v.data_offset - v.sector_bytes, disk_read, &bad) == FatNotFat);
     /* not a volume */
     memset(broken, 0, 512);
     CHECK(fat_mount(&w, bad.size, disk_read, &bad) == FatNotFat);

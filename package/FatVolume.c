@@ -28,13 +28,17 @@ int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context)
         return FatNotFat;
     const uint64_t root_sectors = ((uint64_t)root * 32 + bps - 1) / bps;
     const uint64_t data_sector = reserved + (uint64_t)fats * fat_sectors + root_sectors;
-    if (total <= data_sector || (uint64_t)total * bps > size) return FatNotFat;
-    const uint64_t clusters = (total - data_sector) / spc;
-    if (clusters < 4085) return FatNotFat;  /* FAT12 */
-    v->fat32 = clusters >= 65525;
+    const uint64_t limit = size / bps;
+    if (total <= data_sector || limit <= data_sector) return FatNotFat;
+    const uint64_t declared = (total - data_sector) / spc;
+    if (declared < 4085 || declared > 0x0ffffff0) return FatNotFat;  /* FAT12 or invalid */
+    v->fat32 = declared >= 65525;
     if (v->fat32 ? root != 0 : root == 0) return FatNotFat;
-    /* the table must hold an entry for every cluster */
-    if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < clusters + 2 || clusters > 0x0ffffff0) return FatNotFat;
+    /* the table must hold an entry for every declared cluster */
+    if ((uint64_t)fat_sectors * bps / (v->fat32 ? 4 : 2) < declared + 2) return FatNotFat;
+    const uint64_t usable = total < limit ? total : limit;
+    const uint64_t clusters = (usable - data_sector) / spc;
+    if (!clusters) return FatNotFat;
     v->sector_bytes = bps;
     v->cluster_bytes = bps * spc;
     v->clusters = (uint32_t)clusters;
