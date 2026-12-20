@@ -37,6 +37,9 @@ def replay(path):
 
 
 def main():
+    probe = (PKG / "AstonX70Probe.cpp").read_text()
+    if "gIODTPlane" in probe and "#include <IOKit/IODeviceTreeSupport.h>" not in probe:
+        raise SystemExit("The XNU device tree plane requires IODeviceTreeSupport.h")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, help="Local *.b00 and *.sizes from this phone")
     parser.add_argument("--replay", type=Path, help="Local numeric qrtr-lookup snapshot")

@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
