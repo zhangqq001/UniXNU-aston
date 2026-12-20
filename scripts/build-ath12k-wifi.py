@@ -17,11 +17,11 @@ subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, std
 subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
 resource = subprocess.run([clang, '-print-resource-dir'], check=True, capture_output=True, text=True).stdout.strip() + '/include'
-# aston: optimized for size (-Os) except the packet path, which keeps -O2: at -O2 the stack's 1019 KiB of code left the native kernel
-# 32 KiB more than the iPhone17,2 collection has room for (CI 43259190780); -Os elsewhere saves about 125 KiB.
+# aston: optimized for smallest size (-Oz) except the packet path, which keeps -O2: at -O2 the stack's 1019 KiB of code left the native
+# kernel 32 KiB more than the iPhone17,2 collection has room for (CI 43259190780); -Os saved ~125 KiB and -Oz reclaims additional room for X70.
 HOT = {'ath12k_ce', 'ath12k_dp', 'ath12k_dp_rx', 'ath12k_dp_tx', 'ath12k_hal', 'w7_ce', 'w7_dp', 'w7_dp_rx', 'w7_dp_tx', 'w7_hal',
        'w7_hal_rx', 'w7_hal_tx', 'mac80211_rx', 'mac80211_tx', 'nw_net', 'nw_netdev'}
-flags = ['-target', TRIPLE, '-mkernel', '-Os', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
+flags = ['-target', TRIPLE, '-mkernel', '-Oz', '-g0', '-ffreestanding', '-fno-builtin', '-fno-common', '-fno-strict-aliasing', '-fwrapv',
          '-fno-stack-protector', '-Wno-incompatible-pointer-types', '-Wno-error', '-fno-delete-null-pointer-checks', '-mgeneral-regs-only', '-momit-leaf-frame-pointer', '-std=gnu11', '-w',
          '-DCONFIG_ATH12K_DEBUG', '-DCONFIG_CFG80211=1', '-DCONFIG_MAC80211=1',
          '-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0', '-DCONFIG_MAC80211_RC_DEFAULT=""',
