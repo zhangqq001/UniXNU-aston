@@ -12,7 +12,12 @@ enum {
     AstonX70AppsNode = 1, AstonX70ModemNode = 0, AstonX70Servers = 128,
     AstonX70Wds = 1, AstonX70Dms = 2, AstonX70Nas = 3, AstonX70Wms = 5,
     AstonX70Voice = 9, AstonX70Uim = 11,
-    AstonX70CardStatus = 0, AstonX70Registration, AstonX70PacketStatus, AstonX70QueryCount
+    AstonX70CardStatus = 0, AstonX70Registration, AstonX70PacketStatus, AstonX70BasicCount,
+    AstonX70OperatingMode = AstonX70BasicCount, AstonX70SignalInfo, AstonX70QueryCount
+};
+enum {
+    AstonX70Online = 0, AstonX70Offline = 3, AstonX70PersistentLowPower = 6, AstonX70ModeUnknown = 255,
+    AstonX70LteRsrp = 1, AstonX70NrRsrp = 2, AstonX70InfoUnavailable = 74
 };
 enum {
     AstonX70Ok = 0, AstonX70Waiting = 1, AstonX70NoEndpoint = -1, AstonX70Busy = -2,
@@ -25,6 +30,8 @@ typedef struct {
     uint8_t card_count, card_state[2]; /* 0 absent, 1 present, 2 error */
     uint8_t registration, packet_attach;
     uint8_t packet_status; /* WDS client view, independent of Android's default data subscription */
+    uint8_t mode, signal_valid; /* mode 0 is online only with a successful DMS response */
+    int16_t lte_rsrp, nr_rsrp; /* dBm when the matching signal_valid bit is set */
 } AstonX70Status;
 
 typedef struct {
@@ -34,12 +41,14 @@ typedef struct {
     AstonX70Status status;
     uint32_t client_port;
     uint16_t transaction;
+    uint16_t protocol_error; /* last request, meaningful only for AstonX70Rejected */
     uint8_t pending, query;
     uint64_t started_ms;
     int result;
 } AstonX70Control;
 
-/* Only Get Card Status, Get Serving System and Get Packet Service Status. */
+/* The basic sample has three GETs. DMS Get Operating Mode and NAS Get
+ * Signal Info are independent, explicitly requested diagnostics. No SETs. */
 uint32_t aston_x70_service(unsigned query);
 int aston_x70_request(unsigned query, uint16_t transaction, uint8_t out[QCOM_QMI_HEADER]);
 int aston_x70_reply(unsigned query, uint16_t transaction, const uint8_t *data, uint32_t length, AstonX70Status *status);

@@ -117,7 +117,7 @@ static void test_parser(void)
 {
     uint8_t b[160], req[7];
     AstonX70Status status = {0};
-    CHECK(aston_x70_request(3, 1, req) == AstonX70Invalid);
+    CHECK(aston_x70_request(AstonX70QueryCount, 1, req) == AstonX70Invalid);
     CHECK(aston_x70_request(1, 0, req) == AstonX70Invalid);
     for (unsigned i = 0; i < 3; ++i) {
         unsigned n = response(b, i, 0x1234);
@@ -148,6 +148,63 @@ static void test_parser(void)
     }
     CHECK(status.valid == 7 && status.card_count == 2 && status.card_state[0] == 1 && status.card_state[1] == 1);
     CHECK(status.registration == 1 && status.packet_attach == 1 && status.packet_status == 2);
+}
+
+static void test_radio_gets(void)
+{
+    AstonX70Control c;
+    uint8_t b[256], req[7], compacted[256];
+    const unsigned mode = AstonX70OperatingMode, sig = AstonX70SignalInfo;
+    CHECK(aston_x70_service(mode) == 2 && aston_x70_service(sig) == 3 && AstonX70BasicCount == 3);
+    CHECK(!aston_x70_request(mode, 0x3456, req) && !memcmp(req, (uint8_t[]){0,0x56,0x34,0x2d,0,0,0}, 7));
+    CHECK(!aston_x70_request(sig, 0x3456, req) && !memcmp(req, (uint8_t[]){0,0x56,0x34,0x4f,0,0,0}, 7));
+    CHECK(!aston_x70_open(&c, sink, NULL, 0x4000));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 2, 0, 0, 0)));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 4, 2, 1, 51)));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 4, 3, 1, 52)));
+    CHECK(aston_x70_query(&c, mode, 1) == AstonX70Waiting);
+    /* Error 74 with a spurious zero mode must never report online. */
+    uint8_t m[] = {2,1,0,0x2d,0,11,0,2,4,0,1,0,74,0,1,1,0,0};
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 52, 0x4000, m, sizeof m)) && c.pending);
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 51, 0x4000, m, sizeof m)) && !c.pending);
+    CHECK(c.result == AstonX70Rejected && c.protocol_error == AstonX70InfoUnavailable &&
+          !c.status.valid && c.status.mode == AstonX70ModeUnknown);
+    m[10] = m[12] = 0;
+    for (unsigned v = 0; v <= 255; ++v) {
+        m[17] = v;
+        AstonX70Status s = {.mode = AstonX70ModeUnknown};
+        int rc = aston_x70_reply(mode, 1, m, sizeof m, &s);
+        if (v <= 7 || v == 255) CHECK(!rc && s.valid == (1u << mode) && s.mode == v);
+        else CHECK(rc == AstonX70Invalid && !s.valid && s.mode == AstonX70ModeUnknown);
+    }
+    CHECK(aston_x70_query(&c, mode, 2) == AstonX70Waiting && !c.protocol_error);
+    m[17] = 6; m[1] = 2;
+    CHECK(!aston_x70_feed(&c, b, frame(b, 1, 51, 0x4000, m, sizeof m)));
+    CHECK(!c.result && c.status.mode == AstonX70PersistentLowPower);
+    CHECK(aston_x70_query(&c, sig, 3) == AstonX70Waiting);
+    /* LTE RSRP -105, NR RSRP -82. Include an unrelated optional field. */
+    uint8_t n[64] = {2,3,0,0x4f,0,27,0, 2,4,0,0,0,0,0,
+                     0x17,4,0,0xae,0xff,9,0, 0x14,6,0,0xb0,0xf2,0x97,0xff,0x1e,0, 0x12,1,0,0x91};
+    unsigned len = frame(b, 1, 52, 0x4000, n, 34);
+    CHECK(!aston_x70_feed(&c, compacted, compact(compacted, b, len, 3)));
+    CHECK(!c.result && c.status.signal_valid == 3 && c.status.lte_rsrp == -105 && c.status.nr_rsrp == -82);
+    CHECK(c.status.valid == ((1u << mode) | (1u << sig)));
+    AstonX70Status old = c.status;
+    for (unsigned i = 0; i < 34; ++i)
+        CHECK(aston_x70_reply(sig, 3, n, i, &c.status) == AstonX70Invalid);
+    memcpy(n + 34, n + 14, 7); n[5] = 34;
+    CHECK(aston_x70_reply(sig, 3, n, 41, &c.status) == AstonX70Invalid);
+    CHECK(!memcmp(&old, &c.status, sizeof old));
+    n[17] = 0; n[18] = 0x80; n[5] = 14;
+    CHECK(!aston_x70_reply(sig, 3, n, 21, &c.status) && !c.status.signal_valid && !c.status.nr_rsrp);
+    n[5] = 7;
+    CHECK(!aston_x70_reply(sig, 3, n, 14, &c.status) && !c.status.signal_valid);
+    n[5] = 27; n[17] = 0xae; n[18] = 0xff;
+    CHECK(!aston_x70_reply(sig, 3, n, 34, &c.status) && c.status.signal_valid == 3);
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 5, 3, 1, 52)));
+    CHECK(!c.status.signal_valid && !c.status.nr_rsrp && !c.status.lte_rsrp && c.status.valid == (1u << mode));
+    CHECK(!aston_x70_feed(&c, b, ctrl(b, 5, 2, 1, 51)));
+    CHECK(c.status.mode == AstonX70ModeUnknown && !c.status.valid);
 }
 
 static void test_router(void)
@@ -800,6 +857,7 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < 4; ++i) test_edge(i);
     test_memory();
     test_power();
+    test_radio_gets();
     test_compact();
     test_smem_bounds();
     if (argc == 2 && !strcmp(argv[1], "--replay")) replay();
