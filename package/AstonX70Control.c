@@ -184,6 +184,13 @@ static void invalidate(AstonX70Control *l, unsigned i)
     if (l->pending && l->query == i) {l->pending = 0; l->result = AstonX70Changed;}
 }
 
+void aston_x70_clear_basic(AstonX70Control *l)
+{
+    /* A SIM refresh must not interrupt the negotiated framing of an existing
+     * data path. QRTR service withdrawal and peer reset still revoke it. */
+    if (l) for (unsigned i = 0; i < AstonX70BasicCount; ++i) invalidate(l, i);
+}
+
 static void receive(void *context, QcomQrtr *router, uint32_t port, uint32_t node, uint32_t from,
                     const uint8_t *data, uint32_t length)
 {

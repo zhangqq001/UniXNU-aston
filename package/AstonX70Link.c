@@ -197,7 +197,7 @@ int aston_x70_sample(AstonX70Link *l, uint64_t now_ms)
     if (!l->up || !l->control.router.hello_received) return AstonX70NoEndpoint;
     if (l->scan.active || l->control.pending) return AstonX70Busy;
     l->scan = (AstonX70Scan){.started_ms = now_ms, .last_ms = now_ms, .active = 1, .result = AstonX70Waiting};
-    l->control.status = (AstonX70Status){.mode = AstonX70ModeUnknown};
+    aston_x70_clear_basic(&l->control);
     l->control.protocol_error = 0;
     return scan_step(l, now_ms);
 }

@@ -55,6 +55,7 @@ typedef struct {
 
 /* The basic sample has three GETs. DMS Get Operating Mode, NAS Get Signal
  * Info and WDA Get Data Format are separate, explicit diagnostics. No SETs. */
+void aston_x70_clear_basic(AstonX70Control *link);
 uint32_t aston_x70_service(unsigned query);
 int aston_x70_request(unsigned query, uint16_t transaction, uint8_t out[QCOM_QMI_HEADER]);
 int aston_x70_reply(unsigned query, uint16_t transaction, const uint8_t *data, uint32_t length, AstonX70Status *status);
